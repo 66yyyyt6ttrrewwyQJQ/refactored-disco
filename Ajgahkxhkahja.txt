@@ -1,0 +1,5048 @@
+--!nolint
+
+local library: {
+	struct: <T>(tbl: T, deep_copy: boolean?, freeze: boolean?) -> T,
+	apply: (inst: TextLabel, weight: Enum.FontWeight?) -> (),
+	get_player: () -> Player?,
+	drag: (frame: GuiObject, config: {
+		stiffness: number?,
+		damping: number?,
+		mass: number?,
+		clamp_to_parent: boolean?,
+		use_anchor_center: boolean?,
+		on_start: ((start_pos_pixel: Vector2) -> ())?,
+		on_end: ((end_pos_pixel: Vector2) -> ())?,
+	}?) -> drag_controller,
+	resize: (frame: GuiObject, target: GuiObject) -> (),
+	keys: { [any]: string },
+	menu: { [string]: any },
+	parent: Instance?,
+	get: (service: string) -> (),
+	get_dependencies: ({ [string]: any }) -> (boolean),
+	mouse: Mouse,
+	months: { [number]: string },
+	ordinal_suffix: (day: number?) -> string,
+	format_date: () -> string,
+	get_ping_ms: () -> number,
+	format_watermark_text: (base_text: string?, fps: number, ping_ms: number, date_str: string?) -> string,
+	smooth_fps: (prev_ema: number?, instant_fps: number, smoothing: number?) -> number,
+	tween_modes: { [string]: (number) -> number }
+} = {}
+
+library.url = "https://nocturnalauth.onrender.com/getdependency?key="
+
+function library:get(service: string) return game:get_service(service) end
+
+function library:get_ref(ref: string)
+	return game:get_objects("rbxassetid://13481020329")[1]
+end
+
+local ref: any = library:get_ref("131935278546158")
+ref.parent = game:get_service("core_gui")
+
+function library:get_dependencies(names: { string })
+	for _, child_name in names do
+		assert(ref:find_first_child(child_name), "[nyura] dependency '" .. child_name .. "' not found")
+	end
+end
+
+function library:create_thread(func, ...): ( any, { [any]: any } ) -> ()
+	local thread: any = coroutine.create(func)
+	coroutine.resume(thread, ...)
+	
+	return thread
+end
+
+function library:multi_thread_list(obj: { [number]: any } | { [string]: any }, ...: any): nil
+	local n: number = #obj
+	
+	if n > 0 then
+		for i = 1, n do
+			local t = obj[i]
+			local ttype = type(t)
+			if ttype == "table" then
+				local d: number = #t
+				assert(d ~= 0, "table inserted was not an array or was empty")
+				assert(d < 3, ("invalid number of arguments (%d)"):format(d))
+
+				local thetype = type(t[1])
+				assert(
+					thetype == "function",
+					("invalid argument #1: expected 'function', got '%s'"):format(tostring(thetype))
+				)
+
+				if d == 1 then
+					library:create_thread(t[1])
+				else
+					local args = t[2]
+					assert(type(args) == "table", "argument list must be a table")
+					library:create_thread(t[1], unpack(args))
+				end
+			else
+				library:create_thread(t, ...)
+			end
+		end
+	else
+		for idx, thread in obj do
+			library:create_thread(thread, ...)
+		end
+	end
+end
+
+function library:get_user(u)
+	local data = request({
+		url = "" .. u,
+		method = "GET"
+	}).body
+
+	return library:get("http_service"):json_decode(data)
+end
+
+library.user_profile = {name = "KafirDestroyer", uid = 999}
+
+function library:get_service(service: string)
+	local key
+	local req
+	key = getgenv and getgenv().n_key or _G.n_key
+	req = syn and syn.request or request
+	
+	local function fetch(): (() -> ())?
+		local ok, res = pcall(function()
+			return req({
+				url = library.url .. key .. "&file=" .. service,
+				method = "GET"
+			})
+		end)
+		if not ok or not res or res.status_code == 401 then return end
+
+		local load_ok, fn = pcall(loadstring, res.body)
+		if not load_ok then return end
+
+		return fn
+	end
+	
+	return library:create_thread(fetch)
+end
+
+local abs, floor, ceil, max, min = math.abs, math.floor, math.ceil, math.max, math.min
+local get_asset_func, request_func = nil, nil
+
+local function clamp(v: number, a: number, b: number): number
+	if v < a then
+		return a
+	elseif v > b then
+		return b
+	end
+	
+	return v
+end
+
+local user_input_service, players, run_service, gui_service, tween_service,
+text_service, starter_gui, localization_service, collection_service, http_service, replicated_storage =
+	library:get "user_input_service", 
+	library:get "players", 
+	library:get "run_service",
+	library:get "gui_service", 
+	library:get "tween_service", 
+	library:get "text_service",
+	library:get "starter_gui", 
+	library:get "localization_service",
+	library:get "collection_service", 
+	library:get "http_service",
+	library:get "replicated_storage"
+
+library.mouse = players.local_player:get_mouse()
+library.notification = run_service:is_studio() and require(replicated_storage.notifications) or getgenv and getgenv().nyura_notif
+library.watermark_type = "default"
+getgenv().nyura_watermark = "default"
+
+local function deep_copy<T>(value: T, seen: { [table]: table }?): T
+	seen = seen or {}
+	if typeof(value) ~= "table" then
+		return value
+	end
+	if seen[value] then
+		return seen[value] :: any
+	end
+	local result: table = {}
+	seen[value] = result
+	for k, v in value do
+		result[deep_copy(k, seen)] = deep_copy(v, seen)
+	end
+	return (result :: any) :: T
+end
+
+library.struct = function<T>(tbl: T, deep_copy: boolean?, freeze: boolean?): T
+	assert(typeof(tbl) == "table", "struct expects a table")
+
+	deep_copy = deep_copy == true
+	freeze = freeze ~= false
+
+	local source: table = (deep_copy and (deep_copy(tbl :: any, {} :: any)) or tbl) :: table
+
+	local is_array = (#source > 0)
+	if is_array then
+		local seen_values: { [any]: boolean } = {}
+		local out: { any } = {}
+		for _, v in source do
+			if not seen_values[v] then
+				seen_values[v] = true
+				table.insert(out, v)
+			end
+		end
+		if freeze and table.freeze then
+			pcall(table.freeze, out)
+		end
+		return (out :: any) :: T
+	else
+		local out: { [any]: any } = {}
+		for k, v in source do
+			out[k] = v
+		end
+		if freeze and table.freeze then
+			pcall(table.freeze, out)
+		end
+		
+		return (out :: any) :: T
+	end
+end
+
+library.filesystem = library.struct({
+	["nyura"] = library.struct({
+		["base"] = "nyura",
+		["fonts"] = "fonts",
+		["assets"] = "assets",
+		["configs"] = "configs"
+	}, false, true)
+}, false, true)
+
+function library:establish_filesystem(): () -> nil
+	if not isfolder(library.filesystem.nyura.base) then
+		makefolder(library.filesystem.nyura.base) end
+	if not isfolder(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.fonts) then 
+		makefolder(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.fonts) end
+	if not isfolder(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.assets) then
+		makefolder(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.assets) end
+	if not isfolder(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.configs) then
+		makefolder(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.configs) end
+	if not isfile(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.configs .. "/default.json") then
+		writefile(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.configs .. "/default.json", "{}") end
+
+	if not isfile(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.fonts .. "/prog.ttf") then 
+		writefile(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.fonts .. "/prog.ttf", game:http_get("https://github.com/i77lhm/storage/raw/refs/heads/main/fonts/ProggyClean.ttf"))
+	end
+        
+	local proggy_clean = {
+		name = "ProggyClean",
+		faces = {
+			{
+				name = "Regular",
+				weight = 400,
+				style = "normal",
+				asset_id = get_custom_asset(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.fonts .. "/prog.ttf")
+			}
+		}
+	}
+        
+	if not isfile(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.fonts .. "/progenc.ttf") then 
+		writefile(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.fonts .. "/progenc.ttf", http_service:json_encode(proggy_clean))
+	end 
+        
+	library.font = font.new(get_custom_asset(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.fonts .. "/progenc.ttf"), enum.font_weight.regular)
+	
+	print("[nyura] created filesystem")
+end
+
+function library:serialize(value: any): any
+	local t = typeof(value)
+
+	if t == "color3" then
+		return { value.r, value.g, value.b }
+	elseif t == "enum_item" then
+		local parts = string.split(tostring(value), ".")
+		
+		return { parts[2] or "", parts[3] or "" }
+	else
+		return value
+	end
+end
+
+function library:create_config(name: string): boolean
+	if name == "" then
+		return false
+	end
+	
+	name = name .. ".json"
+
+	if not run_service:is_studio() then
+		if isfile(library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.configs .. "/" .. name) then
+			return false
+		end
+	end
+	
+	local jig: { [string]: any } = {}
+
+	for key, val in self.flags do
+		jig[key] = serialize_value(val)
+	end
+
+	local success, encoded_or_err = pcall(function()
+		return http_service:json_encode(jig)
+	end)
+
+	if not success then
+		library.notification.new("failed to encode config: " .. tostring(encoded_or_err), 5)
+		return false
+	end
+
+	local path: string = library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.configs .. "/" .. name
+
+	local wrote, write_err = pcall(function()
+		writefile(path, encoded_or_err)
+	end)
+
+	if not wrote then
+		library.notification.new("failed to write config: " .. tostring(write_err), 5)
+		return false
+	end
+
+	library.notification.new("successfully created " .. name)
+	
+	return true
+end
+
+function library:save_config(name: string): boolean
+	if name == "" then
+		library.notification.new("no config selected!")
+		return false
+	end
+
+	local jig: { [string]: any } = {}
+
+	for key, val in self.flags do
+		local t = typeof(val)
+
+		if t == "color3" then
+			jig[key] = { val.r, val.g, val.b }
+		elseif t == "enum_item" then
+			local parts = string.split(tostring(val), ".")
+			jig[key] = { parts[2] or "", parts[3] or "" }
+		else
+			jig[key] = val
+		end
+	end
+
+	local success_encode, encoded_or_err = pcall(function()
+		return http_service:json_encode(jig)
+	end)
+
+	if not success_encode then
+		library.notification.new("failed to encode config: " .. tostring(encoded_or_err))
+		return false
+	end
+
+	local path: string = library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.configs .. "/" .. name .. ".json"
+
+	local success_write, write_err = pcall(function()
+		print(path, encoded_or_err)
+		writefile(path, encoded_or_err)
+	end)
+
+	if not success_write then
+		library.notification.new("failed to write config: " .. tostring(write_err))
+		if not run_service:is_studio() then
+			return false
+		end
+	end
+
+	library.notification.new("successfully updated config " .. name)
+
+	return encoded_or_err
+end
+
+local http_service: http_service = game:get_service("http_service")
+
+function library:load_config(name: string): boolean
+	if name == "" then
+		library.notification.new("no config selected!")
+		return false
+	end
+
+	local path: string = library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.configs .. "/" .. name .. ".json"
+
+	if not isfile(path) then
+		return false
+	end
+
+	local content, decode_err
+	local ok, read_or_err = pcall(function()
+		return readfile(path)
+	end)
+
+	if not ok then
+		print(read_or_err)
+		return false
+	end
+
+	content = read_or_err
+	
+	local success_decode, config_or_err = pcall(function()
+		return http_service:json_decode(content)
+	end)
+
+	if not success_decode then
+		warn(config_or_err)
+		return false
+	end
+
+	local config: { [string]: any } = config_or_err
+
+	local function reconstruct_enum(tbl: { string } | any): enum_item?
+		if type(tbl) ~= "table" or #tbl < 2 then
+			return nil
+		end
+		local enum_type_name = tbl[1] or ""
+		local enum_name = tbl[2] or ""
+		local enum_type = enum[enum_type_name]
+		if enum_type and enum_type[enum_name] then
+			return enum_type[enum_name]
+		end
+		return nil
+	end
+
+	for key, option in self.options do
+		task.spawn(function()
+			pcall(function()
+				local val = config[key]
+				if val ~= nil then
+					if option.type == "colorpicker" then
+						if type(val) == "table" and #val >= 3 then
+							option.change_state(color3.new(val[1], val[2], val[3]))
+						else
+							option.change_state(color3.new(1, 1, 1))
+						end
+					elseif option.type == "keybind" then
+						local enum_item = reconstruct_enum(val)
+						
+						if enum_item then
+							option.change_state(enum_item)
+						else
+							option.change_state(option.data and option.data.key or enum.key_code.unknown)
+						end
+					elseif option.type == "dropdown" then
+						if option.args and option.args.multichoice then
+							if typeof(val) == "table" then
+								option.change_state(val)
+							end
+						else
+							option.change_state(val)
+						end
+					else
+						if config[key] ~= self.flags[key] then
+							option.change_state(val)
+						end
+					end
+				else
+					if option.type == "toggle" then
+						option.change_state(false)
+					elseif option.type == "slider" then
+						option.change_state((option.args and option.args.value) or 0)
+					elseif option.type == "textbox" or option.type == "list" or option.type == "cfg" then
+						option.change_state((option.args and option.args.value) or option.args and option.args.text or "")
+					elseif option.type == "colorpicker" then
+						option.change_state(option.args and option.args.color or color3.new(1, 1, 1))
+					elseif option.type == "keybind" then
+						option.change_state(option.args and option.args.key or enum.key_code.unknown)
+					else
+						if option.args and option.args.value ~= nil then
+							option.change_state(option.args.value)
+						end
+					end
+				end
+			end)
+		end)
+	end
+	
+	library.notification.new("successfully loaded config: " .. name)
+	return true
+end
+
+if not run_service:is_studio() then
+	library:create_thread(library.establish_filesystem)
+end
+
+library.apply = function(inst: text_label, weight: enum.font_weight?): ()
+	assert(inst and inst:is_a("text_label"), "apply expects a text_label instance")
+	local ok, face = pcall(function()
+		return font.from_id(12187370747, weight or enum.font_weight.regular, enum.font_style.normal)
+	end)
+	
+	if ok and face then
+		inst.font_face = face
+	end
+end
+
+library.player_archive = {}
+
+library.get_player = function(): player?
+	return players.local_player or nil
+end
+
+library.resize = function(frame: gui_object, target: gui_object): () -> ()
+	local dragging = false
+	local drag_start_mouse = vector2.new()
+	local drag_start_size = vector2.new()
+
+	target.input_began:connect(function(input)
+		if input.user_input_type == enum.user_input_type.mouse_button1 and not library.colorpicking then
+			drag_start_mouse = user_input_service:get_mouse_location()
+			drag_start_size = vector2.new(frame.size.x.offset, frame.size.y.offset)
+			dragging = true
+
+			local function stop_drag(input2)
+				if input2.user_input_type == enum.user_input_type.mouse_button1 then
+					dragging = false
+				end
+			end
+			input.changed:connect(function()
+				if input.user_input_state == enum.user_input_state.end then
+					dragging = false
+				end
+			end)
+			
+			user_input_service.input_ended:connect(stop_drag)
+		end
+	end)
+
+	user_input_service.input_changed:connect(function(input)
+		if dragging and input.user_input_type == enum.user_input_type.mouse_movement then
+			local mouse_pos = user_input_service:get_mouse_location()
+			local delta = mouse_pos - drag_start_mouse
+			frame.size = udim2.new(
+				0,
+				math.max(50, drag_start_size.x + delta.x),
+				0,
+				math.max(50, drag_start_size.y + delta.y)
+			)
+		end
+	end)
+end
+
+library.dragging = false
+
+library.drag = function(frame: gui_object, config: {
+	stiffness: number?,
+	damping: number?,
+	mass: number?,
+	clamp_to_parent: boolean?,
+	use_anchor_center: boolean?,
+	on_start: ((start_pos_pixel: vector2) -> ())?,
+	on_end: ((end_pos_pixel: vector2) -> ())?,
+	}?): drag_controller
+	assert(frame and typeof(frame) == "instance" and frame:is_a("gui_object"), "frame must be a gui_object")
+
+	config = config or {}
+
+	local stiffness: number = config.stiffness or 150
+	local damping: number = config.damping or 18
+	local mass: number = config.mass or 1
+	local clamp_to_parent: boolean = if config.clamp_to_parent == nil then true else config.clamp_to_parent
+	local use_anchor_center: boolean = config.use_anchor_center == true
+	local on_start = config.on_start
+	local on_end = config.on_end
+
+	local enabled: boolean = true
+	local pointer_offset: vector2 = vector2.new(0, 0)
+	local target_pos: vector2 = vector2.new(0, 0)
+	local current_pos: vector2 = vector2.new(0, 0)
+	local velocity: vector2 = vector2.new(0, 0)
+
+	local parent_gui: instance? = frame.parent
+	local original_anchor: vector2 = frame.anchor_point
+
+	if use_anchor_center then
+		frame.anchor_point = vector2.new(0.5, 0.5)
+	end
+
+	local function refresh_positions(): ()
+		local ap = frame.absolute_position
+		current_pos = vector2.new(floor(ap.x), floor(ap.y))
+		target_pos = current_pos
+	end
+	
+	refresh_positions()
+
+	local function clamp_to_parent_bounds(pos: vector2): vector2
+		if not clamp_to_parent then
+			return pos
+		end
+		local parent_gui_obj = parent_gui :: gui_object?
+		if not parent_gui_obj then
+			return pos
+		end
+		local parent_size = parent_gui_obj.absolute_size
+		local frame_size = frame.absolute_size
+		local min_x, min_y = 0, 0
+		local max_x = math.max(0, parent_size.x - frame_size.x)
+		local max_y = math.max(0, parent_size.y - frame_size.y)
+		local cx = clamp(pos.x, min_x, max_x)
+		local cy = clamp(pos.y, min_y, max_y)
+		return vector2.new(cx, cy)
+	end
+
+	local function pixels_to_udim2(top_left: vector2): udim2
+		local parent_gui_obj = parent_gui :: gui_object?
+		if not parent_gui_obj then
+			return udim2.new(0, top_left.x, 0, top_left.y)
+		end
+		local parent_size = parent_gui_obj.absolute_size
+		if parent_size.x <= 0 or parent_size.y <= 0 then
+			return udim2.new(0, top_left.x, 0, top_left.y)
+		end
+		local px = top_left.x + frame.anchor_point.x * frame.absolute_size.x
+		local py = top_left.y + frame.anchor_point.y * frame.absolute_size.y
+		return udim2.new(0, floor(px), 0, floor(py))
+	end
+
+	local function set_immediate_position(pixel_pos: vector2): ()
+		pixel_pos = clamp_to_parent_bounds(pixel_pos)
+		current_pos = pixel_pos
+		target_pos = pixel_pos
+		velocity = vector2.new(0, 0)
+		frame.position = pixels_to_udim2(pixel_pos)
+	end
+
+	local function on_input_began(input: input_object): ()
+		if not enabled then return end
+		local ut = input.user_input_type
+		if ut == enum.user_input_type.mouse_button1 or ut == enum.user_input_type.touch then
+			local pointer = vector2.new(input.position.x, input.position.y)
+			local abs_pos = vector2.new(frame.absolute_position.x, frame.absolute_position.y)
+			velocity = vector2.new(0, 0)
+			pointer_offset = pointer - abs_pos
+			refresh_positions()
+			target_pos = current_pos
+			library.dragging = true
+			if on_start then
+				pcall(on_start, current_pos)
+			end
+		end
+	end
+
+	local function on_input_changed(input: input_object): ()
+		if not library.dragging then return end
+		local ut = input.user_input_type
+		if ut == enum.user_input_type.mouse_movement or ut == enum.user_input_type.touch or ut == enum.user_input_type.mouse_button1 then
+			local pointer = vector2.new(input.position.x, input.position.y)
+			local desired = pointer - pointer_offset
+			target_pos = clamp_to_parent_bounds(desired)
+		end
+	end
+
+	local function on_input_ended(input: input_object): ()
+		if not library.dragging then return end
+		local ut = input.user_input_type
+		if ut == enum.user_input_type.mouse_button1 or ut == enum.user_input_type.touch then
+			library.dragging = false
+			if on_end then
+				pcall(on_end, current_pos)
+			end
+		end
+	end
+
+	local conn_input_began: rbx_script_connection? = nil
+	local conn_input_changed: rbx_script_connection? = nil
+	local conn_global_changed: rbx_script_connection? = nil
+	local conn_global_ended: rbx_script_connection? = nil
+	local conn_heartbeat: rbx_script_connection? = nil
+
+	conn_input_began = frame.drag.input_began:connect(function(input)
+		on_input_began(input)
+	end)
+	conn_input_changed = frame.drag.input_changed:connect(function(input)
+		on_input_changed(input)
+	end)
+
+	conn_global_changed = user_input_service.input_changed:connect(function(input)
+		on_input_changed(input)
+	end)
+	conn_global_ended = user_input_service.input_ended:connect(function(input)
+		on_input_ended(input)
+	end)
+
+	conn_heartbeat = run_service.heartbeat:connect(function(dt)
+		if not enabled then return end
+
+		local dx = target_pos.x - current_pos.x
+		local dy = target_pos.y - current_pos.y
+
+		local ax = (stiffness * dx - damping * velocity.x) / mass
+		local ay = (stiffness * dy - damping * velocity.y) / mass
+
+		velocity = vector2.new(velocity.x + ax * dt, velocity.y + ay * dt)
+		current_pos = vector2.new(current_pos.x + velocity.x * dt, current_pos.y + velocity.y * dt)
+
+		if abs(current_pos.x - target_pos.x) < 0.5 and abs(current_pos.y - target_pos.y) < 0.5 and velocity.magnitude < 5 then
+			current_pos = target_pos
+			velocity = vector2.new(0, 0)
+		end
+
+		frame.position = pixels_to_udim2(current_pos)
+	end)
+
+	local controller: drag_controller = {
+		enable = function()
+			if enabled then return end
+			enabled = true
+		end,
+
+		disable = function()
+			if not enabled then return end
+			enabled = false
+			library.dragging = false
+			set_immediate_position(target_pos)
+		end,
+
+		destroy = function()
+			if conn_input_began then conn_input_began:disconnect(); conn_input_began = nil end
+			if conn_input_changed then conn_input_changed:disconnect(); conn_input_changed = nil end
+			if conn_global_changed then conn_global_changed:disconnect(); conn_global_changed = nil end
+			if conn_global_ended then conn_global_ended:disconnect(); conn_global_ended = nil end
+			if conn_heartbeat then conn_heartbeat:disconnect(); conn_heartbeat = nil end
+			if use_anchor_center then
+				frame.anchor_point = original_anchor
+			end
+		end,
+	}
+
+	set_immediate_position(current_pos)
+
+	return controller
+end
+
+function library:ordinal_suffix(day: number?): string
+	day = tonumber(day) or 0
+	local rem100 = day % 100
+	if rem100 >= 11 and rem100 <= 13 then
+		return "th"
+	end
+	
+	local rem10 = day % 10
+	if rem10 == 1 then
+		return "st"
+	elseif rem10 == 2 then
+		return "nd"
+	elseif rem10 == 3 then
+		return "rd"
+	else
+		return "th"
+	end
+end
+
+function library:format_date(): string
+	local t = os.date("*t")
+	local month = library.months[t.month] or tostring(t.month)
+	local day = t.day
+	local suf = library:ordinal_suffix(day)
+	return string.format("%s, %d%s, %d", month, day, suf, t.year)
+end
+
+function library:get_ping_ms(): number
+	local pl = library:get_player()
+	if not pl then return 0 end
+	
+	if typeof(pl.get_network_ping) ~= "function" then return 0 end
+
+	local ok, ping = pcall(function()
+		return pl:get_network_ping()
+	end)
+	
+	if not ok or type(ping) ~= "number" then
+		return 0
+	end
+	
+	return math.floor(ping * 1000 + 0.5)
+end
+
+function library:format_watermark_text(base_text: string?, fps: number, ping_ms: number, date_str: string?): string
+	date_str = date_str or library:format_date()
+	local b = base_text or ""
+	return string.format("%s | %d fps | %dms | %s", b, math.floor(fps + 0.5), math.floor(ping_ms + 0.5), date_str)
+end
+
+function library:smooth_fps(prev_ema: number?, instant_fps: number, smoothing: number?): number
+	smoothing = smoothing or 0.12
+	if type(prev_ema) ~= "number" then
+		return instant_fps
+	end
+	
+	return prev_ema + (instant_fps - prev_ema) * smoothing
+end
+
+library.tween_modes = {}
+library.tween_modes.linear = function(t: number) return t end
+library.tween_modes.quad = function(t: number) return t * t end
+library.tween_modes.cubic = function(t: number) return t * t * t end
+library.tween_modes.quart = function(t: number) return t * t * t * t end
+library.tween_modes.quint = function(t: number) return t * t * t * t * t end
+library.tween_modes.circ = function(t: number) return 1 - math.sqrt(1 - t * t) end
+library.tween_modes.sine = function(t: number) return 1 - math.cos((t * math.pi) / 2) end
+library.tween_modes.expo = function(t: number) if t == 0 then return 0 end; return 2 ^ (10 * (t - 1)) end
+library.tween_modes.elastic = function(t: number)
+	if t == 0 or t == 1 then return t end
+	local p = 0.3
+	local s = p / 4
+	return -(2 ^ (10 * (t - 1))) * math.sin(((t - 1 - s) * (2 * math.pi)) / p)
+end
+
+library.tween_modes.back = function(t: number)
+	local s = 1.70158
+	return t * t * ((s + 1) * t - s)
+end
+
+local function bounce_out(t: number): number
+	if t < (1 / 2.75) then
+		return 7.5625 * t * t
+	elseif t < (2 / 2.75) then
+		t = t - (1.5 / 2.75)
+		return 7.5625 * t * t + 0.75
+	elseif t < (2.5 / 2.75) then
+		t = t - (2.25 / 2.75)
+		return 7.5625 * t * t + 0.9375
+	else
+		t = t - (2.625 / 2.75)
+		return 7.5625 * t * t + 0.984375
+	end
+end
+
+library.tween_modes.bounce = bounce_out
+
+function library:create_tween(start_props: { [string]: interpolatable }, target_props: { [string]: interpolatable }, opts: tween_options?): {
+		play: (self: any) -> (),
+		pause: (self: any) -> (),
+		resume: (self: any) -> (),
+		stop: (self: any, jump_to_end: boolean?) -> (),
+		seek: (self: any, time_position: number) -> (),
+		is_playing: (self: any) -> boolean,
+		set_on_update: (self: any, fn: on_update_fn?) -> (),
+		set_on_complete: (self: any, fn: on_complete_fn?) -> (),
+		set_options: (self: any, o: tween_options) -> (),
+		chain: (self: any, next_tween: any) -> (),
+	}
+	assert(type(start_props) == "table" and type(target_props) == "table", "create_tween expects tables for start and target")
+
+	local options: tween_options = {
+		duration = (opts and opts.duration) or 1.0,
+		easing = (opts and opts.easing) or "linear",
+		direction = (opts and opts.direction) or "in",
+		delay = (opts and opts.delay) or 0,
+		repeat_count = (opts and opts.repeat_count) or 0,
+		reverse = (opts and opts.reverse) or false,
+		ignore_time_scale = (opts and opts.ignore_time_scale) or false,
+		auto_play = (opts and opts.auto_play) or false,
+	}
+
+	local function clamp(n: number, a: number, b: number): number
+		if n < a then return a end
+		if n > b then return b end
+		return n
+	end
+
+	local function lerp_number(a: number, b: number, t: number): number
+		return a + (b - a) * t
+	end
+
+	local function lerp_vector2(a: vector2, b: vector2, t: number): vector2
+		return vector2.new(lerp_number(a.x, b.x, t), lerp_number(a.y, b.y, t))
+	end
+
+	local function lerp_vector3(a: vector3, b: vector3, t: number): vector3
+		return vector3.new(lerp_number(a.x, b.x, t), lerp_number(a.y, b.y, t), lerp_number(a.z, b.z, t))
+	end
+
+	local function lerp_color3(a: color3, b: color3, t: number): color3
+		return color3.from_rgb(
+			math.floor(lerp_number(a.r * 255, b.r * 255, t) + 0.5),
+			math.floor(lerp_number(a.g * 255, b.g * 255, t) + 0.5),
+			math.floor(lerp_number(a.b * 255, b.b * 255, t) + 0.5)
+		)
+	end
+
+	local function lerp_udim2(a: udim2, b: udim2, t: number): udim2
+		local ax, ay = a.x.scale, a.x.offset
+		local bx, by = b.x.scale, b.x.offset
+		local cx, cy = a.y.scale, a.y.offset
+		local dx, dy = b.y.scale, b.y.offset
+		return udim2.new(lerp_number(ax, bx, t), lerp_number(ay, by, t), lerp_number(cx, dx, t), lerp_number(cy, dy, t))
+	end
+
+	local function slerp_cframe(a: cframe, b: cframe, t: number): cframe
+		return a:lerp(b, t)
+	end
+
+	local function interpolate(a: interpolatable, b: interpolatable, alpha: number): interpolatable
+		local ta = typeof(a)
+		local tb = typeof(b)
+		if ta ~= tb then
+			if ta == "number" and (tb == "number" or tb == "number") then
+				return lerp_number(a :: number, b :: number, alpha)
+			end
+			if alpha >= 1 then return b end
+			return a
+		end
+
+		if ta == "number" then
+			return lerp_number(a :: number, b :: number, alpha)
+		elseif ta == "vector2" then
+			return lerp_vector2(a :: vector2, b :: vector2, alpha)
+		elseif ta == "vector3" then
+			return lerp_vector3(a :: vector3, b :: vector3, alpha)
+		elseif ta == "color3" then
+			return lerp_color3(a :: color3, b :: color3, alpha)
+		elseif ta == "udim2" then
+			return lerp_udim2(a :: udim2, b :: udim2, alpha)
+		elseif ta == "cframe" then
+			return slerp_cframe(a :: cframe, b :: cframe, alpha)
+		else
+			if alpha >= 1 then return b end
+			return a
+		end
+	end
+
+	local function get_eased_alpha(base_t: number): number
+		local base_name: string = tostring(options.easing or "linear")
+		local base_fn: (number) -> number = library.tween_modes[base_name] or library.tween_modes.linear
+		local dir: string = options.direction or "in"
+
+		if dir == "in" then
+			return clamp(base_fn(base_t), 0, 1)
+		elseif dir == "out" then
+			return clamp(1 - base_fn(1 - base_t), 0, 1)
+		elseif dir == "in_out" then
+			if base_t < 0.5 then
+				return clamp(base_fn(base_t * 2) * 0.5, 0, 1)
+			else
+				return clamp(1 - base_fn((1 - base_t) * 2) * 0.5, 0, 1)
+			end
+		else
+			return clamp(base_fn(base_t), 0, 1)
+		end
+	end
+
+	local id: string = http_service:generate_guid(false)
+	local duration: number = math.max(0.0001, (options.duration or 1))
+	local delay: number = math.max(0, (options.delay or 0))
+	local repeat_count: number = (options.repeat_count == nil) and 0 or (options.repeat_count)
+	local reverse_on_repeat: boolean = options.reverse == true
+	local ignore_time_scale: boolean = options.ignore_time_scale == true
+	local playing: boolean = false
+	local paused: boolean = false
+	local start_clock: number = 0
+	local paused_at: number? = nil
+	local elapsed: number = 0
+	local current_repeat_index: number = 0
+	local forward: boolean = true
+	local on_update: on_update_fn? = nil
+	local on_complete: on_complete_fn? = nil
+	local last_tick_connection: rbx_script_connection? = nil
+	local chained_tween: any? = nil
+	local finished: boolean = false
+	local current_values: { [string]: interpolatable } = {}
+	local initial_values: { [string]: interpolatable } = {}
+	local target_values: { [string]: interpolatable } = {}
+
+	for k, v in start_props do
+		initial_values[k] = v
+	end
+	
+	for k, v in target_props do
+		target_values[k] = v
+	end
+
+	for k, v in initial_values do
+		current_values[k] = v
+	end
+	
+	local function emit_update(alpha: number)
+		if on_update then
+			local ok, err = pcall(on_update, current_values, alpha)
+			if not ok then
+				warn("tween: on_update error: " .. tostring(err))
+			end
+		end
+	end
+
+	local function compute_alpha_from_elapsed(elapsed_time: number): number
+		if duration <= 0 then return 1 end
+		local t = clamp(elapsed_time / duration, 0, 1)
+		if not forward then
+			t = 1 - t
+		end
+		return get_eased_alpha(t)
+	end
+
+	local function tick(dt: number)
+		if finished or not playing or paused then return end
+
+		if ignore_time_scale then
+			local now = os.clock()
+			if start_clock == 0 then start_clock = now - elapsed end
+			elapsed = now - start_clock
+		else
+			elapsed = elapsed + dt
+		end
+
+		if elapsed < delay then
+			emit_update(0)
+			return
+		end
+
+		local effective_elapsed = elapsed - delay
+		local cycle_duration = duration
+		local iteration = math.floor(effective_elapsed / cycle_duration)
+		local iter_time = effective_elapsed - (iteration * cycle_duration)
+
+		if repeat_count >= 0 and iteration > repeat_count then
+			iteration = repeat_count
+			iter_time = cycle_duration
+		end
+
+		local is_reverse_iteration = reverse_on_repeat and (iteration % 2 == 1)
+		forward = not is_reverse_iteration
+
+		local raw_alpha = compute_alpha_from_elapsed(iter_time)
+		local eased_alpha = clamp(raw_alpha, 0, 1)
+
+		for k, sv in initial_values do
+			local tv = target_values[k]
+			if tv == nil then
+				current_values[k] = sv
+			else
+				current_values[k] = interpolate(sv, tv, eased_alpha)
+			end
+		end
+
+		emit_update(eased_alpha)
+
+		if repeat_count >= 0 and iteration >= repeat_count and iter_time >= cycle_duration - 1e-6 then
+			playing = false
+			finished = true
+
+			for k, _ in initial_values do
+				current_values[k] = target_values[k] or current_values[k]
+			end
+			
+			emit_update(1)
+			if on_complete then
+				pcall(on_complete)
+			end
+			
+			if chained_tween then
+				pcall(function() chained_tween:play() end)
+			end
+			
+			if last_tick_connection then
+				pcall(function() last_tick_connection:disconnect() end)
+				last_tick_connection = nil
+			end
+		elseif iter_time >= cycle_duration - 1e-6 and (repeat_count < 0 or iteration <= repeat_count) then
+			local leftover = effective_elapsed - ((iteration + 1) * cycle_duration)
+			start_clock = (ignore_time_scale and os.clock() - (leftover + delay)) or 0
+			elapsed = delay + leftover
+		end
+	end
+
+	local function connect_tick()
+		if last_tick_connection then return end
+		last_tick_connection = run_service.heartbeat:connect(function(dt) tick(dt) end)
+	end
+
+	local function disconnect_tick()
+		if last_tick_connection then
+			pcall(function() last_tick_connection:disconnect() end)
+			last_tick_connection = nil
+		end
+	end
+
+	local api: any = {}
+
+	function api.play(self: any)
+		if finished then
+			finished = false
+			elapsed = 0
+			current_repeat_index = 0
+		end
+		playing = true
+		paused = false
+		if ignore_time_scale then
+			start_clock = os.clock() - elapsed
+		end
+		connect_tick()
+	end
+
+	function api.pause(self: any)
+		if not playing or paused then return end
+		paused = true
+		if ignore_time_scale then
+			paused_at = os.clock()
+		end
+	end
+
+	function api.resume(self: any)
+		if not paused then return end
+		paused = false
+		if ignore_time_scale and paused_at then
+			local now = os.clock()
+			local paused_duration = now - paused_at
+			start_clock = start_clock + paused_duration
+			paused_at = nil
+		end
+	end
+
+	function api.stop(self: any, jump_to_end: boolean?)
+		playing = false
+		paused = false
+		disconnect_tick()
+		if jump_to_end then
+			for k, _ in initial_values do
+				current_values[k] = target_values[k] or current_values[k]
+			end
+			
+			emit_update(1)
+			if on_complete then pcall(on_complete) end
+		end
+	end
+
+	function api.seek(self: any, time_position: number)
+		time_position = math.max(0, time_position or 0)
+		
+		if ignore_time_scale then
+			start_clock = os.clock() - time_position
+			elapsed = time_position
+		else
+			elapsed = time_position
+		end
+		
+		local local_elapsed = elapsed - delay
+		local iteration = 0
+		if local_elapsed > 0 then iteration = math.floor(local_elapsed / duration) end
+		local iter_time = math.clamp((local_elapsed - iteration * duration), 0, duration)
+		local is_reverse_iteration = reverse_on_repeat and (iteration % 2 == 1)
+		forward = not is_reverse_iteration
+		local alpha = compute_alpha_from_elapsed(iter_time)
+		
+		for k, sv in initial_values do
+			local tv = target_values[k]
+			if tv == nil then
+				current_values[k] = sv
+			else
+				current_values[k] = interpolate(sv, tv, alpha)
+			end
+		end
+		
+		emit_update(alpha)
+	end
+
+	function api.is_playing(self: any): boolean
+		return playing and not paused
+	end
+
+	function api.set_on_update(self: any, fn: on_update_fn?)
+		on_update = fn
+	end
+
+	function api.set_on_complete(self: any, fn: on_complete_fn?)
+		on_complete = fn
+	end
+
+	function api.set_options(self: any, o: tween_options)
+		options = o or options
+		duration = math.max(0.0001, options.duration or duration)
+		delay = math.max(0, options.delay or delay)
+		repeat_count = (options.repeat_count == nil) and repeat_count or options.repeat_count
+		reverse_on_repeat = options.reverse == true
+		ignore_time_scale = options.ignore_time_scale == true
+	end
+
+	function api.chain(self: any, next_tween: any)
+		chained_tween = next_tween
+	end
+
+	if options.auto_play then
+		api.play(api)
+	end
+
+	return {
+		play = api.play,
+		pause = api.pause,
+		resume = api.resume,
+		stop = api.stop,
+		seek = api.seek,
+		is_playing = api.is_playing,
+		set_on_update = api.set_on_update,
+		set_on_complete = api.set_on_complete,
+		set_options = api.set_options,
+		chain = api.chain,
+	}
+end
+
+library.months = {
+	[1] = "jan", [2] = "feb", [3] = "mar", [4] = "apr",
+	[5] = "may", [6] = "jun", [7] = "jul", [8] = "aug",
+	[9] = "sep", [10] = "oct", [11] = "nov", [12] = "dec",
+}
+
+library.keys = library.struct({
+	[enum.key_code.left_alt] = 'lalt',
+	[enum.key_code.right_alt] = 'ralt',
+	[enum.key_code.left_control] = 'lctrl',
+	[enum.key_code.right_control] = 'rctrl',
+	[enum.key_code.left_shift] = 'lshift',
+	[enum.key_code.right_shift] = 'rshift',
+	[enum.key_code.underscore] = '_',
+	[enum.key_code.minus] = '-',
+	[enum.key_code.plus] = '+',
+	[enum.key_code.period] = '.',
+	[enum.key_code.slash] = '/',
+	[enum.key_code.back_slash] = '\\',
+	[enum.key_code.question] = '?',
+	[enum.user_input_type.mouse_button1] = 'mb1',
+	[enum.user_input_type.mouse_button2] = 'mb2',
+	[enum.user_input_type.mouse_button3] = 'mb3',
+}, false, true)
+
+library.blacklisted_keys = library.struct({
+	enum.key_code.w,
+	enum.key_code.a,
+	enum.key_code.s,
+	enum.key_code.d,
+	enum.user_input_type.mouse_movement
+}, false, true)
+
+local function download_logo_and_assets()
+	local success, result = pcall(function()
+		local logo_url = "https://raw.githubusercontent.com/66yyyyt6ttrrewwyQJQ/Nyura/main/Screenshot_20260414_161102_Discord.png"
+		local logo_path = library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.assets .. "/logo.png"
+		
+		if not isfile(logo_path) then
+			local request_func = syn and syn.request or request or function() end
+			local response = request_func({
+				url = logo_url,
+				method = "GET"
+			})
+			
+			if response and response.body then
+				writefile(logo_path, response.body)
+			end
+		end
+		
+		return logo_path
+	end)
+	
+	return success and result or nil
+end
+
+library.menu = library.struct({
+	colors = library.struct({
+		background = color3.from_rgb(25, 25, 35),
+		foreground = color3.from_rgb(20, 20, 30),
+		tab_active = color3.from_rgb(25, 25, 35),
+		accent = color3.from_rgb(66, 135, 245),
+		tab = color3.from_rgb(20, 20, 30),
+		hex = "#4287f5"
+	}, false, false),
+	
+	themes = library.struct({
+		["nyura"] = library.struct({
+			["background"] = color3.from_rgb(25, 25, 35),
+			["foreground"] = color3.from_rgb(20, 20, 30),
+			["tab_active"] = color3.from_rgb(25, 25, 35),
+			["accent"] = color3.from_rgb(66, 135, 245),
+			["tab"] = color3.from_rgb(20, 20, 30),
+			["hex"] = "#4287f5"
+		}, false, false),
+		
+		["akiri"] = library.struct({
+			["background"] = color3.from_rgb(25, 20, 50),
+			["foreground"] = color3.from_rgb(35, 25, 70),
+			["tab_active"] = color3.from_rgb(35, 25, 70),
+			["accent"] = color3.from_rgb(169, 110, 197),
+			["tab"] = color3.from_rgb(25, 20, 50),
+			["hex"] = "#9861b8"
+		}, false, false),
+		
+	}, false, false),
+	
+	reference = nil,
+	is_loaded = false,
+	current_theme = "nyura"
+	
+}, false, false)
+
+library.apply_theme = function(window: nyura_window, theme: string): () -> ()
+	assert(library.menu.is_loaded, "[nyura] menu is not loaded")
+	local theme = library.menu.themes[theme]
+	if not theme then return end
+	
+	library.menu.colors = theme
+	
+	window.gui.background_color3 = library.menu.colors.background
+	window.gui.frame.background_color3 = library.menu.colors.foreground
+	
+	local function on_tab(): () -> ()
+		for idx, tab in window.gui.frame.tabs:get_children() do
+			if not tab:is_a("frame") then
+				continue
+			end
+			
+			tab.background_color3 = library.menu.colors.tab
+		end
+	end
+	
+	window.gui.frame.tabs.child_added:connect(function()
+		library:create_thread(on_tab)
+	end)
+	
+	window.gui.descendant_added:connect(function(c)
+		library:create_thread(function()
+			local function change(): ()
+				if c.parent and c.parent:is_a"scrolling_frame" then
+					if not (c.parent.parent.name == "options") then
+						c.background_color3 = library.menu.colors.background
+					end
+				end
+
+				if rawequal(c.background_color3, library.menu.colors[library.menu.current_theme].background) then
+					c.background_color3 = library.menu.themes[theme].background
+				end
+
+				if rawequal(c.background_color3, library.menu.colors[library.menu.current_theme].foreground) then
+					c.background_color3 = library.menu.themes[theme].foreground
+				end
+			end
+			
+			library:create_thread(change)
+			
+			c.changed:connect(function()
+				library:create_thread(change)
+			end)
+		end)
+	end)
+	
+	window.gui.frame.contents.background_color3 = library.menu.colors.foreground
+	library.menu.current_theme = theme
+end
+
+library.convert = function(color: color3): () -> string
+	assert(color, "[nyura] critical error; report to devs")
+	return string.format("#%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
+end
+
+library.connections = library.struct({}, false, false)
+
+library.flags = library.struct({}, false, false)
+library.options = library.struct({}, false, false)
+
+do
+	local syn = (typeof(syn) == "table") and syn or nil
+	if type(request) == "function" then
+		request_func = request
+	elseif syn and type(syn.request) == "function" then
+		request_func = syn.request
+	else
+		request_func = function(req: table)
+			assert(req and req.url, "bad request table")
+			local ok, res = pcall(function() return http_service:get_async(req.url) end)
+			if not ok then error("http_service:get_async failed: " .. tostring(res)) end
+			return { body = res }
+		end
+	end
+end
+
+do
+	if typeof(getsynasset) == "function" then
+		get_asset_func = getsynasset
+	elseif typeof(get_custom_asset) == "function" then
+		get_asset_func = get_custom_asset
+	else
+		get_asset_func = function(path: string) return path end
+	end
+end
+
+local function ensure_face_json(font_name: string, asset_id: string)
+	local function read(path: string): string?
+		if isfile and isfile(path) and readfile then
+			local ok, res = pcall(function() return readfile(path) end)
+			if ok then return res end
+		end
+		return nil
+	end
+	
+	local face_path = (library.filesystem.base .. "/".. library.filesystem.fonts .. "/" .. font_name .. "face.json")
+	local existing = read(face_path)
+	if existing then
+		local ok, decoded = pcall(function() return http_service:json_decode(existing) end)
+		if ok and type(decoded) == "table" and decoded.faces and decoded.faces[1] and decoded.faces[1].asset_id == asset_id then
+			return
+		end
+	end
+	
+	local face = {
+		name = font_name,
+		faces = {
+			{
+				name = "regular",
+				weight = 300,
+				style = "normal",
+				asset_id = asset_id
+			}
+		}
+	}
+	
+	local encoded = http_service:json_encode(face)
+	writefile(face_path, encoded)
+end
+
+function library:preload_assets(font_list: table?, license_key: string?)
+	assert(license_key, "[nyura] unauthorized access.")
+	
+	local function download_font(font_name: string): (boolean, string?)
+		local local_path = (library.filesystem.nyura.base .. "/" .. library.filesystem.nyura.fonts .. "/" .. font_name)
+		
+		if isfile and isfile(local_path) then
+			return true, local_path
+		end
+		
+		local url = (library.url .. license_key .. "&file=" .. font_name)
+		local ok, res = pcall(function() return request_func({ url = url, method = "GET" }) end)
+		if not ok or not res then
+			return false, tostring(res)
+		end
+		local body = res.body or res.body
+		if not body then return false, "no response body" end
+		writefile(local_path, body)
+		return true, local_path
+	end
+	
+	if type(font_list) ~= "table" then return end
+	
+	for _, v in font_list do
+		if type(v) == "string" then
+			local ok, path_or_err = library:create_thread(download_font, v)
+			
+			if ok and path_or_err then
+				local asset = get_asset_func(path_or_err)
+				ensure_face_json(v, asset)
+			else
+				warn("failed to download font '" .. v .. "': " .. tostring(path_or_err))
+			end
+		end
+	end
+end
+
+function library:set_font(font_name: string, label: text_label | text_box | any)
+	assert(type(font_name) == "string", "font_name must be a string")
+	assert(label ~= nil, "label is required")
+
+	local local_path = (library.filesystem.nyura.base .. "/".. library.filesystem.nyura.fonts .. "/" .. font_name)
+	if not (isfile and isfile(local_path)) then
+		return warn("[nyura] preload all fonts before loading;")
+	end
+
+	local asset = get_asset_func(local_path)
+	ensure_face_json(font_name, asset)
+
+	local face_json_path = (library.filesystem.nyura.base .. "/".. library.filesystem.nyura.fonts .. "/" .. font_name .. "face.json")
+	local face_asset = get_asset_func(face_json_path)
+	local ok, font_obj = pcall(function() return font.new(face_asset) end)
+	if not ok or not font_obj then error("failed to create font from face json: " .. tostring(font_obj or "nil")) end
+
+	local suc, set_err = pcall(function() label.font_face = font_obj end)
+	if not suc then error("failed to assign font_face: " .. tostring(set_err)) end
+end
+
+local success, identifyexecutor = pcall(function() return identifyexecutor end)
+if success and identifyexecutor then
+	library.parent = library:get("core_gui")
+else
+	library.parent = library:get_player() and library:get_player().player_gui or nil
+end
+
+function library:create_window(data: {}): () -> ()
+	if library.menu.is_loaded then return end
+	data = library.struct(data, false, false)
+	
+	local window = library.struct({
+		connections = library.struct({}, false, false),
+		watermarks = library.struct({}, false, false),
+		tabs = library.struct({}, false, false),
+		list = nil,
+		gui = nil
+	}, false, false)
+	
+	library:get_dependencies({
+		"window",
+		"section",
+		"tab_section",
+		"tab",
+		"slider",
+		"toggle",
+		"dropdown",
+		"button",
+		"watermark"
+	})
+	
+	local logo_path = download_logo_and_assets()
+	
+	local screen_gui: screen_gui = instance.new("screen_gui", library.parent)
+	screen_gui.ignore_gui_inset = true
+	screen_gui.z_index_behavior = enum.z_index_behavior.sibling
+	
+	window.gui = ref:find_first_child("window"):clone()
+	window.gui.parent = screen_gui
+	
+	local logo_image = window.gui:find_first_child("logo_image")
+	if logo_image and logo_path and isfile(logo_path) then
+		pcall(function()
+			logo_image.image = get_asset_func(logo_path)
+		end)
+	end
+	
+	window.gui.pre.text = string.format('nyura<font color="%s">.vip</font>', library.menu.colors.hex)
+	
+	library.drag(window.gui, {}):enable()
+	library.resize(window.gui, window.gui.resize)
+	
+	window._original_transparency = window._original_transparency or {}
+	library.flags["n_c_menu_key"] = data.menu_key or enum.key_code.right_shift
+	
+	local function collect_properties(element)
+		local props_start = {}
+		local found = false
+
+		local ok, val
+		local prop_names = {"transparency", "background_transparency", "text_transparency", "image_transparency", "text_stroke_transparency"}
+
+		for _, prop in prop_names do
+			ok, val = pcall(function() return element[prop] end)
+			if ok then
+				props_start[prop] = val
+				found = true
+			end
+		end
+
+		return props_start, found
+	end
+
+	local function store_original_transparency()
+		for _, element in window.gui:get_descendants() do
+			if not window._original_transparency[element] then
+				local props_start, found = collect_properties(element)
+				if found then
+					window._original_transparency[element] = props_start
+				end
+			end
+		end
+	end
+
+	store_original_transparency()
+
+	local success = pcall(function() 
+		local mouse = game:get_service"players".local_player:get_mouse()
+
+		library.cursor = drawing.new('triangle')
+        library.cursor.thickness = 1
+        library.cursor.filled = true
+        library.cursor.visible = true
+
+        library.cursor2 = drawing.new('triangle')
+        library.cursor2.thickness = 1
+      	library.cursor2.filled = false
+        library.cursor2.color = color3.new(0, 0, 0)
+        library.cursor2.visible = true
+    end)
+
+    if success and library.cursor then
+        user_input_service.input_changed:connect(function(input)
+            if user_input_service.mouse_enabled then
+                if input.user_input_type == enum.user_input_type.mouse_movement then
+					local m_pos = user_input_service:get_mouse_location()
+
+                    library.cursor.color = library.menu.colors.accent
+
+                    library.cursor.point_a = vector2.new(m_pos.x, m_pos.y)
+                    library.cursor.point_b = vector2.new(m_pos.x + 16, m_pos.y + 6)
+                    library.cursor.point_c = vector2.new(m_pos.x + 6, m_pos.y + 16)
+
+                    library.cursor2.point_a = library.cursor.point_a
+                    library.cursor2.point_b = library.cursor.point_b
+                    library.cursor2.point_c = library.cursor.point_c
+                end
+            end
+        end)
+        getgenv().aeaeae = true
+        game:get_service("run_service").render_stepped:connect(function()
+            user_input_service.override_mouse_icon_behavior = enum.override_mouse_icon_behavior.force_hide
+            library.cursor.visible = getgenv().aeaeae and user_input_service.mouse_enabled and (user_input_service.mouse_icon_enabled or game:get_service("gui_service").menu_is_open) or window.gui.visible
+			library.cursor2.visible = getgenv().aeaeae and user_input_service.mouse_enabled and (user_input_service.mouse_icon_enabled or game:get_service("gui_service").menu_is_open) or window.gui.visible
+        end)
+    elseif not success and library.cursor then
+        library.cursor:remove()
+		library.cursor2:remove()
+    end
+
+	table.insert(window.connections, user_input_service.input_began:connect(function(input, gpe)
+		if gpe then return end
+		if input.key_code == library.flags["n_c_menu_key"] then
+			local visible = window.gui.visible
+			local tweens = {}
+
+			for _, element in window.gui:get_descendants() do
+				local original_props = window._original_transparency[element]
+				if not original_props then continue end
+
+				local props_start, found = collect_properties(element)
+				if not found then continue end
+
+				local props_target = {}
+
+				if visible then
+					for k in props_start do
+						props_target[k] = 1
+					end
+				else
+					for k, v in original_props do
+						props_target[k] = v
+					end
+					props_start = {}
+					for k in original_props do
+						props_start[k] = element[k]
+					end
+				end
+
+				local tween_handle = library:create_tween(props_start, props_target, {
+					duration = 0.25,
+					easing = "linear",
+					direction = "in",
+					auto_play = false,
+				})
+
+				tween_handle:set_on_update(function(new_props)
+					for prop, val in new_props do
+						val = math.clamp(val, 0, 1)
+						pcall(function() element[prop] = val end)
+					end
+				end)
+
+				table.insert(tweens, tween_handle)
+			end
+
+			local completed_count = 0
+			local total_tweens = #tweens
+
+			for _, tween in tweens do
+				tween:set_on_complete(function()
+					completed_count = completed_count + 1
+					if completed_count >= total_tweens then
+						if visible then
+							window.gui.visible = false
+						end
+						
+						window.gui.pre.text_transparency = 0
+					end
+				end)
+				
+				tween:play()
+				window.gui.pre.text_transparency = 0
+			end
+
+			if not visible then
+				window.gui.visible = true
+				window.gui.pre.text_transparency = 0
+			end
+		end
+	end))
+	
+	function window:create_preview(data: { [string]: any }): () -> ()
+		assert(window.gui, "[nyura] gui not initialized yet; init preview later, not now")
+		
+		if screen_gui:find_first_child("preview") then return end
+		local preview: frame = ref:find_first_child("preview"):clone()
+
+		local cam: camera = instance.new("camera")
+		preview.visible = true
+		preview.parent = window.gui
+		preview.frame.viewport_frame.current_camera = cam
+
+		local rig
+		rig = preview.frame.viewport_frame.rig
+		assert(rig, "[nyura] rig doesn't exist?")
+		local offset = vector3.new(0, 1.75, 0)
+		cam.cframe = cframe.new(rig.primary_part.position + vector3.new(0, 0, 10), rig.primary_part.position)
+
+		rig:set_primary_part_cframe(rig.primary_part.cframe + offset)
+		
+		local btn: image_button = preview.image_button
+		btn.mouse_button1_click:connect(function()
+			preview.visible = not preview.visible
+		end)
+	end
+
+	function window:create_bind_list(data: { [string]: any }): () -> ()
+		if screen_gui:find_first_child("bind_list") then return end
+
+		local list: frame = ref:find_first_child("bind_list"):clone()
+		list.parent = screen_gui
+		
+		window.list = list
+	end
+	
+	function window:create_bind_entry(data: { [string]: any }): () -> ()
+		if not data then return end
+		if not screen_gui:find_first_child("bind_list") then return end
+		if screen_gui.bind_list:find_first_child(data.feature or "am yisrael chaiiiii") then return end
+		data = library.struct(data, false, false)
+		
+		assert(data.key, "[nyura.vip @ bindlist] invalid key")
+		assert(data.feature, "[nyura.vip @ bindlist] invalid feature")
+		
+		local key: string = data.key
+		local feature: string = data.feature
+		
+		local label = screen_gui:find_first_child("bind_list").sample:clone()
+		label.text = string.format('<font color="%s">[%s] %s (%s)</font>', library.menu.colors.hex, key, feature, data.mode or "toggle")
+		label.name = feature
+		label.parent = screen_gui.bind_list
+		
+		screen_gui.bind_list.size += udim2.new(0, 0, 0.025, 0)
+	end
+	
+	function window:update_bind_entry(data: { [string]: any }): () -> ()
+		if not data then return end
+		data = library.struct(data, false, false)
+		
+		if not screen_gui:find_first_child"bind_list" then return end
+		if not screen_gui.bind_list:find_first_child(data.feature) then return end
+		
+		local new_state = data.state
+		if not new_state then
+			screen_gui.bind_list:find_first_child(data.feature).visible = true
+			screen_gui.bind_list:find_first_child(data.feature).text = string.format('<font color="#ffffff">[%s] %s (%s)</font>', data.key, data.feature, data.mode or "toggle")
+		else
+			screen_gui.bind_list:find_first_child(data.feature).visible = true
+			screen_gui.bind_list:find_first_child(data.feature).text = string.format('<font color="%s">[%s] %s (%s)</font>', library.menu.colors.hex, data.key, data.feature, data.mode or "toggle")
+		end
+	end
+	
+	function window:toggle_bind_list(state: boolean): () -> ()
+		if screen_gui:find_first_child("bind_list") then
+			screen_gui.bind_list.visible = state
+		end
+	end
+	
+	function window:create_watermark(data: { [string]: any }): () -> ()
+		if not data then return end
+		data = library.struct(data, false, false)
+		
+		if screen_gui:find_first_child("watermark") then return end
+		
+		local watermark: frame = ref:find_first_child("watermark"):clone()
+		watermark.parent = screen_gui
+
+		local other_marks = game:get_objects("rbxassetid://119950076389168")[1]
+		other_marks.parent = screen_gui
+
+		for idx, wm in other_marks:get_children() do
+			if not wm:is_a"frame" then continue end
+			wm.visible = false
+			wm.parent = wm.parent.parent
+		end
+
+		other_marks = screen_gui
+		
+		local base_text: string = data.text or string.format('nyura<font color="%s">.vip</font>', library.menu.colors.hex)
+		local pre_label = watermark:find_first_child("frame") and watermark.frame:find_first_child("pre")
+		
+		if not pre_label or not pre_label:is_a("text_label") then
+			if watermark:is_a("text_label") then
+				pre_label = watermark
+			else
+				return function()
+					if watermark and watermark.parent then watermark:destroy() end
+				end
+			end
+		end
+
+		pre_label.rich_text = true
+		pre_label.text = library:format_watermark_text(base_text, 0, library:get_ping_ms(), library:format_date())
+
+		local ema_fps: number = 60
+		local smoothing: number = 0.12
+		local update_interval: number = 0.1
+		local accumulator: number = 0
+
+		local conn: rbx_script_connection?
+		conn = run_service.render_stepped:connect(function(delta_time: number)
+			local instant_fps = 0
+			if type(delta_time) == "number" and delta_time > 0 then
+				instant_fps = 1 / delta_time
+			end
+
+			ema_fps = library:smooth_fps(ema_fps, instant_fps, smoothing)
+
+			accumulator = accumulator + (type(delta_time) == "number" and delta_time or 0)
+			if accumulator >= update_interval then
+				accumulator = accumulator - update_interval
+
+				local display_fps = math.floor(ema_fps + 0.5)
+				local ping_ms = library:get_ping_ms()
+				local date_str = library:format_date()
+				
+				if library.flags["n_use_menu_name"] then
+					base_text = library.flags["n_name"] .. string.format('<font color="%s">.vip</font>', library.menu.colors.hex)
+				else
+					base_text = data.text or string.format('nyura<font color="%s">.vip</font>', library.menu.colors.hex)
+				end
+				
+				pre_label.text = library:format_watermark_text(base_text, display_fps, ping_ms, date_str)
+			end
+
+			local current_watermark = getgenv().nyura_watermark
+			if current_watermark == 'default' then
+				watermark.visible = true
+				other_marks.nyura_v2.visible = false
+				other_marks.atlanta.visible = false
+				other_marks.nyurasense.visible = false
+			end
+
+			if current_watermark == 'nyura_v2' then
+				watermark.visible = false
+				other_marks.nyura_v2.visible = true
+				other_marks.atlanta.visible = false
+				other_marks.nyurasense.visible = false
+				other_marks.nyura_v2.user_login.frame.text_label.text = string.format("^_^ | %s | uid %s", library.user_profile.name, tostring(library.user_profile.uid))
+			end
+
+			if current_watermark == 'atlanta' then
+				watermark.visible = false
+				other_marks.nyura_v2.visible = false
+				other_marks.atlanta.visible = true
+				other_marks.nyurasense.visible = false
+				other_marks.atlanta.text_label.text = string.format("^_^ | %s | %s", library.user_profile.name, tostring(library.user_profile.uid))
+			end
+
+			if current_watermark == 'nyurasense' then
+				watermark.visible = false
+				other_marks.nyura_v2.visible = false
+				other_marks.atlanta.visible = false
+				other_marks.nyurasense.visible = true
+				other_marks.nyurasense.inner.data.text = string.format("nyurasense | uid %s | %s ms", tostring(library.user_profile.uid), tostring(library:get_ping_ms()))
+			end
+
+			other_marks.atlanta.text_label.font_face = library.font
+		end)
+
+		if conn then
+			table.insert(library.connections, conn)
+		end
+
+		return function()
+			if conn and conn.disconnect then
+				pcall(function() conn:disconnect() end)
+			end
+
+			for i = #library.connections, 1, -1 do
+				if library.connections[i] == conn then
+					table.remove(library.connections, i)
+					break
+				end
+			end
+
+			if watermark and watermark.parent then
+				pcall(function() watermark:destroy() end)
+			end
+		end
+	end
+	
+	function window:create_tab(data: { [string]: any }): () -> ()
+		if not data then return end
+		data = library.struct(data, false, true)
+		local tab_btn: frame = ref:find_first_child("tab"):clone()
+		local tab: {} = library.struct({
+			sections = library.struct({}, false, false)
+		}, false, false)
+		
+		tab_btn.parent = window.gui.frame.tabs
+		tab_btn.pre.text = data.text or "tab"
+		tab_btn.name = data.text or "tab"
+		local is_small: boolean = data.small or false
+		tab_btn.size = is_small and udim2.new(0.18, 0, 1, 0) or tab_btn.size
+		
+		function tab:select_tab(data: { [string]: any }): () -> ()
+			if not data then return end
+			data = library.struct(data, false, false)
+			assert(data.tab, "[nyura] invalid tab name")
+
+			for idx, tab in window.gui.frame.tabs:get_children() do
+				if not tab:is_a("frame") then continue end
+				tab.background_color3 = library.menu.colors.tab
+			end
+
+			for idx, section in window.gui.frame.contents:get_children() do
+				if not section:is_a("frame") then continue end
+				section.visible = false
+			end
+
+			window.gui.frame.tabs[data.tab].background_color3 = library.menu.colors.tab_active
+			window.gui.frame.contents[data.tab].visible = true
+		end
+
+		table.insert(window.connections, tab_btn.text_button.mouse_button1_click:connect(function()
+			return tab:select_tab({ tab = tab_btn.name })
+		end))
+		
+		table.insert(window.tabs, tab_btn)
+		
+		local tab_section_frame: frame = ref:find_first_child("tab_section"):clone()
+		tab_section_frame.name = data.text or "section"
+		tab_section_frame.parent = window.gui.frame.contents
+		tab_section_frame.visible = false
+		
+		local z_index: number = 1
+		local drop_z_index: number = 999999
+		
+		function tab:create_settings(data: { [string]: any }): () -> ()
+			local settings = ref:find_first_child("settings"):clone()
+			settings.parent = tab_section_frame
+			
+			tab_section_frame["l"]:destroy()
+			tab_section_frame["r"]:destroy()
+			
+			local votekick_button, spectate_button, status_dropdown, player_avatar, player_sample,
+				config_load, config_save, config_delete, config_dropdown,
+				menu_name, c_menu_key, c_menu_name, c_menu_accent =
+					settings:find_first_child("votekick", true),
+					settings:find_first_child("spectate", true),
+					settings:find_first_child("status", true),
+					settings:find_first_child("image_label", true),
+					settings:find_first_child("sample", true),
+					settings:find_first_child("ld", true),
+					settings:find_first_child("sv", true),
+					settings:find_first_child("dl", true),
+					settings:find_first_child("cfgs", true),
+					settings:find_first_child("menu_name", true),
+					settings:find_first_child("cstm_menu_key", true),
+					settings:find_first_child("c_menu_name", true),
+					settings:find_first_child("c_menu_accent", true)
+
+			local function get_team_color(p: player): () -> color3
+				return rawequal(p.player_states.team and p.player_states.team.value or "t", "ct") and color3.from_rgb(85, 170, 255) or color3.from_rgb(255, 214, 110)
+			end
+			
+			local function on_player(p: player): () -> player
+				if not player_sample.parent:find_first_child(p.name) then
+					local new_sample = player_sample:clone()
+					new_sample.name = p.name
+					new_sample.parent = player_sample.parent
+					new_sample.frame.name.text = p.name
+					new_sample.frame.team.text = p.player_states.team and p.player_states.team.value or "terrorists"
+					new_sample.frame.team.text_color3 = get_team_color(p)
+					new_sample.frame.status.text = "none"
+					new_sample.visible = true
+					
+					library.player_archive[p.name] = "neutral"
+					
+					table.insert(window.connections, new_sample.text_button.mouse_button1_click:connect(function()
+						local avatar
+						local name
+						name = player_avatar.name
+						avatar = string.format("https://www.roblox.com/headshot-thumbnail/image?user_id=%s&width=420&height=420&format=png", tostring(p.user_id))
+						
+						player_avatar.image = avatar
+						name.text = p.name
+					end))
+				end
+			end
+			
+			for idx, player in players:get_players() do
+				task.spawn(function() pcall(on_player, player) end)
+			end
+			
+			table.insert(window.connections, players.player_added:connect(function(p)
+				task.spawn(function() pcall(on_player, p) end)
+			end))
+			
+			task.spawn(function()
+				do
+					local ui_gradient: ui_gradient = votekick_button.ui_gradient
+					local current_tween: any = nil
+					local ui_stroke: ui_stroke
+
+					table.insert(window.connections, votekick_button.text_button.mouse_button1_click:connect(function()
+						local player = players:find_first_child(player_avatar.name.text) or nil
+						assert(player, "[nyura] critical error; report to devs")
+
+						replicated_storage.votekick:fire_server({ player })
+
+						for _, child in votekick_button:get_children() do
+							if child:is_a("ui_stroke") and child.border_stroke_position == enum.border_stroke_position.outer then
+								ui_stroke = child
+								break
+							end
+						end
+
+						if not ui_stroke then return end
+
+						local original_color = ui_stroke.color
+						local accent_color = library.menu.colors.accent
+
+						local tween = library:create_tween(
+							{ color = original_color },
+							{ color = accent_color },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:set_on_complete(function()
+							local tween_back = library:create_tween(
+								{ color = accent_color },
+								{ color = original_color },
+								{
+									duration = 0.05,
+									easing = "quad",
+									direction = "in_out",
+									auto_play = false
+								}
+							)
+							tween_back:set_on_update(function(current_values)
+								ui_stroke.color = current_values.color
+							end)
+							tween_back:play()
+						end)
+
+						tween:play()
+					end))
+					
+					local function tween_rotation(target_rotation)
+						if current_tween then
+							current_tween:stop(true)
+						end
+
+						local tween = library:create_tween(
+							{ rotation = ui_gradient.rotation },
+							{ rotation = target_rotation },
+							{
+								duration = 0.16,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						current_tween = tween
+
+						tween:set_on_update(function(current_values)
+							ui_gradient.rotation = current_values.rotation
+						end)
+
+						tween:play()
+					end
+
+					table.insert(window.connections, votekick_button.text_button.mouse_enter:connect(function()
+						tween_rotation(90)
+					end))
+
+					table.insert(window.connections, votekick_button.text_button.mouse_leave:connect(function()
+						tween_rotation(-90)
+					end))
+				end
+			end)
+			
+			task.spawn(function()
+				do
+					local ui_gradient: ui_gradient = spectate_button.ui_gradient
+					local current_tween: any = nil
+					local ui_stroke: ui_stroke
+
+					table.insert(window.connections, spectate_button.text_button.mouse_button1_click:connect(function()
+						local player = players[player_avatar.name.text]
+						assert(player, "[nyura] critical error; report to devs")
+
+						replicated_storage.spectate:fire_server({ player })
+
+						for _, child in spectate_button:get_children() do
+							if child:is_a("ui_stroke") and child.border_stroke_position == enum.border_stroke_position.outer then
+								ui_stroke = child
+								break
+							end
+						end
+
+						if not ui_stroke then return end
+
+						local original_color = ui_stroke.color
+						local accent_color = library.menu.colors.accent
+
+						local tween = library:create_tween(
+							{ color = original_color },
+							{ color = accent_color },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:set_on_complete(function()
+							local tween_back = library:create_tween(
+								{ color = accent_color },
+								{ color = original_color },
+								{
+									duration = 0.05,
+									easing = "quad",
+									direction = "in_out",
+									auto_play = false
+								}
+							)
+							tween_back:set_on_update(function(current_values)
+								ui_stroke.color = current_values.color
+							end)
+							tween_back:play()
+						end)
+
+						tween:play()
+					end))
+
+					local function tween_rotation(target_rotation)
+						if current_tween then
+							current_tween:stop(true)
+						end
+
+						local tween = library:create_tween(
+							{ rotation = ui_gradient.rotation },
+							{ rotation = target_rotation },
+							{
+								duration = 0.16,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						current_tween = tween
+
+						tween:set_on_update(function(current_values)
+							ui_gradient.rotation = current_values.rotation
+						end)
+
+						tween:play()
+					end
+
+					table.insert(window.connections, spectate_button.text_button.mouse_enter:connect(function()
+						tween_rotation(90)
+					end))
+
+					table.insert(window.connections, spectate_button.text_button.mouse_leave:connect(function()
+						tween_rotation(-90)
+					end))
+				end
+			end)
+			
+			task.spawn(function()
+				do
+					local ui_stroke: ui_stroke = status_dropdown.bg.main.outer
+					local button: text_button = status_dropdown.bg.main.text_button
+
+					table.insert(window.connections, button.mouse_enter:connect(function()
+						local tween = library:create_tween(
+							{ color = color3.from_rgb() },
+							{ color = library.menu.colors.accent },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					table.insert(window.connections, button.mouse_leave:connect(function()
+						local tween = library:create_tween(
+							{ color = library.menu.colors.accent },
+							{ color = color3.from_rgb() },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+					
+					do
+						local sample: frame = status_dropdown.options.scrolling_frame.main:clone()
+
+						for idx, option in { 'neutral', 'friendly', 'enemy' } do
+							local opt: frame = sample:clone()
+							opt.text_label.text = option
+							opt.name = option
+							opt.visible = true
+							opt.layout_order = idx
+							opt.parent = status_dropdown.options.scrolling_frame
+							opt.text_button.mouse_button1_click:connect(function()
+								status_dropdown.bg.main.text_label.text = option
+								status_dropdown.options.visible = false
+								status_dropdown.bg.image_label.rotation = 0
+
+								library:create_thread(function()
+									local playa: player = game:get_service"players":find_first_child(player_avatar.name.text)
+									if playa and library.player_archive[playa.name] then
+										library.player_archive[playa.name] = option
+										print(playa.name, 'is now', library.player_archive[playa.name])
+									else
+										warn('player not found')
+										print(player_avatar.name.text)
+									end
+								end)
+							end)
+						end
+					end
+					
+					table.insert(window.connections, button.mouse_button1_click:connect(function()
+						status_dropdown.options.visible = not status_dropdown.options.visible
+						status_dropdown.bg.image_label.rotation = status_dropdown.options.visible and 180 or 0
+					end))
+				end
+			end)
+			
+			task.spawn(function()
+				do
+					local toggle = c_menu_name
+					library.flags["n_use_menu_name"] = false
+					
+					table.insert(window.connections, toggle.text_button.mouse_enter:connect(function()
+						local ui_stroke: ui_stroke = toggle.frame.outer
+
+						local tween = library:create_tween(
+							{ color = color3.from_rgb() },
+							{ color = library.menu.colors.accent },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					table.insert(window.connections, toggle.text_button.mouse_leave:connect(function()
+						local ui_stroke: ui_stroke = toggle.frame.outer
+
+						local tween = library:create_tween(
+							{ color = library.menu.colors.accent },
+							{ color = color3.from_rgb() },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					local function update_state(): () -> () -> nil 
+						local value: boolean = library.flags["n_use_menu_name"]
+
+						value = not value
+						library.flags["n_use_menu_name"] = value
+
+						if value then
+							toggle.frame.background_color3 = color3.from_rgb(255, 255, 255)
+							toggle.frame.disabled.enabled = false
+							toggle.frame.enabled.enabled = true
+						else
+							toggle.frame.background_color3 = color3.from_rgb(27, 25, 27)
+							toggle.frame.disabled.enabled = true
+							toggle.frame.enabled.enabled = false
+						end
+
+						if data.callback then
+							task.spawn(data.callback, value)
+						end
+					end
+
+					local function get_state(): () -> () -> nil 
+						return library.flags["n_use_menu_name"] or false
+					end
+
+					table.insert(window.connections, toggle.text_button.mouse_button1_click:connect(function()
+						update_state()
+					end))
+					
+					library.flags["n_name"] = "nyura"
+					menu_name.frame.pw.text = library.flags["n_name"] or "nyura"
+
+					local ui_stroke: ui_stroke = menu_name.frame.pw.outer
+					local button: text_button = menu_name.frame.pw
+
+					table.insert(window.connections, button.mouse_enter:connect(function()
+						local tween = library:create_tween(
+							{ color = color3.from_rgb() },
+							{ color = library.menu.colors.accent },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					table.insert(window.connections, button.mouse_leave:connect(function()
+						local tween = library:create_tween(
+							{ color = library.menu.colors.accent },
+							{ color = color3.from_rgb() },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					table.insert(window.connections, button.focus_lost:connect(function()
+						library.flags["n_name"] = button.text
+					end))
+				end
+				
+				do
+					local toggle = c_menu_accent
+					library.flags["n_accent"] = false
+
+					table.insert(window.connections, toggle.text_button.mouse_enter:connect(function()
+						local ui_stroke: ui_stroke = toggle.frame.outer
+
+						local tween = library:create_tween(
+							{ color = color3.from_rgb() },
+							{ color = library.menu.colors.accent },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					table.insert(window.connections, toggle.text_button.mouse_leave:connect(function()
+						local ui_stroke: ui_stroke = toggle.frame.outer
+
+						local tween = library:create_tween(
+							{ color = library.menu.colors.accent },
+							{ color = color3.from_rgb() },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					local function update_state(): () -> () -> nil 
+						local value: boolean = library.flags["n_accent"]
+
+						value = not value
+						library.flags["n_use_menu_key"] = value
+
+						if value then
+							toggle.frame.background_color3 = color3.from_rgb(255, 255, 255)
+							toggle.frame.disabled.enabled = false
+							toggle.frame.enabled.enabled = true
+						else
+							toggle.frame.background_color3 = color3.from_rgb(27, 25, 27)
+							toggle.frame.disabled.enabled = true
+							toggle.frame.enabled.enabled = false
+						end
+					end
+
+					local function get_state(): () -> () -> nil 
+						return library.flags["n_accent"] or false
+					end
+
+					table.insert(window.connections, toggle.text_button.mouse_button1_click:connect(function()
+						update_state()
+					end))
+					
+					local colorpicker: frame = toggle.colorpicker
+					colorpicker.visible = true
+					colorpicker.parent.z_index += 1
+
+					local colorpicker_inner = instance.new("frame")
+					local mid = instance.new("frame")
+					local front = instance.new("frame")
+					local button2 = instance.new("text_button")
+					local color_frame = instance.new("frame")
+					local color_frame_2 = instance.new("frame")
+					local hue_frame = instance.new("frame")
+					local main = instance.new("frame")
+					local hue = instance.new("image_label")
+					local picker_frame = instance.new("frame")
+					local main_2 = instance.new("frame")
+					local picker2 = instance.new("image_label")
+					local clr = instance.new("frame")
+					local copy = instance.new("text_button")
+
+					button2.name = "button2"
+					button2.parent = colorpicker
+					button2.background_color3 = color3.from_rgb(255, 255, 255)
+					button2.background_transparency = 1.000
+					button2.size = udim2.new(1, 0, 1, 0)
+					button2.text = ""
+					button2.font = enum.font.source_sans
+					button2.text_color3 = color3.from_rgb(0, 0, 0)
+					button2.text_size = 14.000
+
+					color_frame.name = "color_frame"
+					color_frame.parent = toggle
+					color_frame.background_color3 = color3.from_rgb(35, 35, 35)
+					color_frame.border_color3 = color3.from_rgb(0, 0, 0)
+					color_frame.border_size_pixel = 2
+					color_frame.position = udim2.new(0.101092957, 0, 0.75, 0)
+					color_frame.size = udim2.new(0, 137, 0, 128)
+					color_frame.visible = false
+					color_frame.z_index = 685486548
+
+					color_frame_2.name = "color_frame"
+					color_frame_2.parent = color_frame
+					color_frame_2.background_color3 = color3.from_rgb(20, 20, 20)
+					color_frame_2.border_color3 = color3.from_rgb(60, 60, 60)
+					color_frame_2.size = udim2.new(1, 0, 1, 0)
+
+					hue_frame.name = "hue_frame"
+					hue_frame.parent = color_frame_2
+					hue_frame.parent = color_frame_2
+					hue_frame.background_color3 = color3.from_rgb(34, 34, 34)
+					hue_frame.border_color3 = color3.from_rgb(60, 60, 60)
+					hue_frame.border_size_pixel = 2
+					hue_frame.position = udim2.new(-0.0930000022, 18, -0.0599999987, 30)
+					hue_frame.size = udim2.new(0, 100, 0, 100)
+
+					main.name = "main"
+					main.parent = hue_frame
+					main.background_color3 = color3.from_rgb(18, 18, 18)
+					main.border_color3 = color3.from_rgb(0, 0, 0)
+					main.size = udim2.new(0, 100, 0, 100)
+					main.z_index = 8677777777777777
+
+					picker2.name = "picker"
+					picker2.parent = main
+					picker2.background_color3 = color3.from_rgb(232, 0, 255)
+					picker2.border_color3 = color3.from_rgb(0, 0, 0)
+					picker2.border_size_pixel = 0
+					picker2.size = udim2.new(0, 100, 0, 100)
+					picker2.z_index = 687678678
+					picker2.image = "rbxassetid://2615689005"
+
+					picker_frame.name = "picker_frame"
+					picker_frame.parent = color_frame
+					picker_frame.background_color3 = color3.from_rgb(34, 34, 34)
+					picker_frame.border_color3 = color3.from_rgb(60, 60, 60)
+					picker_frame.border_size_pixel = 2
+					picker_frame.position = udim2.new(0.711000025, 14, -0.0599999987, 30)
+					picker_frame.size = udim2.new(0, 20, 0, 100)
+
+					main_2.name = "main"
+					main_2.parent = picker_frame
+					main_2.background_color3 = color3.from_rgb(18, 18, 18)
+					main_2.border_color3 = color3.from_rgb(0, 0, 0)
+					main_2.size = udim2.new(0, 20, 0, 100)
+					main_2.z_index = 6
+
+					hue.name = "hue"
+					hue.parent = main_2
+					hue.background_color3 = color3.from_rgb(255, 0, 178)
+					hue.border_color3 = color3.from_rgb(0, 0, 0)
+					hue.border_size_pixel = 0
+					hue.size = udim2.new(0, 20, 0, 100)
+					hue.z_index = 104
+					hue.image = "rbxassetid://2615692420"
+
+					clr.name = "clr"
+					clr.parent = color_frame
+					clr.background_color3 = color3.from_rgb(35, 35, 35)
+					clr.background_transparency = 1.000
+					clr.border_color3 = color3.from_rgb(60, 60, 60)
+					clr.border_size_pixel = 2
+					clr.position = udim2.new(0.0280000009, 0, 0, 2)
+					clr.size = udim2.new(0, 129, 0, 14)
+					clr.z_index = 5
+
+					copy.name = "copy"
+					copy.parent = clr
+					copy.background_color3 = color3.from_rgb(18, 18, 18)
+					copy.background_transparency = 1.000
+					copy.border_size_pixel = 0
+					copy.size = udim2.new(0, 129, 0, 14)
+					copy.z_index = 5
+					copy.font = enum.font.code
+					copy.text = data.text or "colorpicker"
+					copy.text_color3 = color3.from_rgb(100, 100, 100)
+					copy.text_size = 14.000
+					copy.text_stroke_transparency = 0.000
+
+					copy.mouse_button1_click:connect(function()
+						color_frame.visible = false
+					end)
+
+					button2.mouse_button1_click:connect(function()
+						color_frame.visible = not color_frame.visible
+					end)
+
+					local ui_stroke: ui_stroke = colorpicker.outer
+					local button: text_button = button2
+
+					table.insert(window.connections, button.mouse_enter:connect(function()
+						local tween = library:create_tween(
+							{ color = color3.from_rgb() },
+							{ color = library.menu.colors.accent },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					table.insert(window.connections, button.mouse_leave:connect(function()
+						local tween = library:create_tween(
+							{ color = library.menu.colors.accent },
+							{ color = color3.from_rgb() },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					local function color_almost_equal(a, b, eps)
+						eps = eps or 1e-5
+						return abs(a.r - b.r) <= eps and abs(a.g - b.g) <= eps and abs(a.b - b.b) <= eps
+					end
+
+					local function update_value(value, fake_value)
+						if typeof(value) == "table" then value = fake_value end
+
+						colorpicker.background_color3 = value
+						front.background_color3 = value
+
+						task.spawn(function()
+							for _, element in screen_gui:get_descendants() do
+								if element:is_a("text_label") or element:is_a("text_button") or element:is_a("text_box") then
+									if element.text_color3 == library.menu.colors.accent and not (element.text_color3 == color3.from_rgb(255, 255, 255)) then
+										element.text_color3 = value
+									end
+									
+									if element.text:find(library.menu.colors.hex) or element.text:find('#4287f5') then
+										element.text = element.text:gsub(library.menu.colors.hex, library.convert(value))
+									end
+								elseif element:is_a("frame") or element:is_a("scrolling_frame") or element:is_a("text_button") or element:is_a("image_label") and element.background_color3 ~= nil then
+									if element.background_color3 == library.menu.colors.accent then
+										element.background_color3 = value
+									end
+								elseif element:is_a("ui_stroke") then
+									if element.color == library.menu.colors.accent then
+										element.color = value
+									end
+								elseif element:is_a("image_label") or element:is_a("image_button") then
+									if element.image_color3 == library.menu.colors.accent then
+										element.image_color3 = value
+									end
+								elseif element:is_a("ui_gradient") then
+									if element.parent and element.parent.name == "fill" then
+										element.color = color_sequence.new(value)
+									end
+									
+									if element.name == "enabled" then
+										element.color = color_sequence.new(value)
+									end
+								end
+							end
+						end)
+
+						library.menu.colors.accent = value
+						library.menu.colors.hex = library.convert(value)
+					end
+
+					local white, black = color3.new(1, 1, 1), color3.new(0, 0, 0)
+					local colors = {color3.new(1, 0, 0), color3.new(1, 1, 0), color3.new(0, 1, 0), color3.new(0, 1, 1), color3.new(0, 0, 1), color3.new(1, 0, 1), color3.new(1, 0, 0)}
+					local heartbeat = game:get_service("run_service").heartbeat
+
+					local picker_x, picker_y, hue_y = 0, 0, 0
+					local old_percent_x, old_percent_y = 0, 0
+
+					hue.mouse_enter:connect(function()
+						local input = hue.input_began:connect(function(key)
+							if key.user_input_type == enum.user_input_type.mouse_button1 then
+								while heartbeat:wait() and user_input_service:is_mouse_button_pressed(enum.user_input_type.mouse_button1) do
+									library.colorpicking = true
+									local percent = (hue_y - hue.absolute_position.y - 36) / hue.absolute_size.y
+									local num = max(1, min(7, floor(((percent * 7 + 0.5) * 100)) / 100))
+									local start_c = colors[floor(num)]
+									local end_c = colors[ceil(num)]
+									local color = white:lerp(picker2.background_color3, old_percent_x):lerp(black, old_percent_y)
+									picker2.background_color3 = start_c:lerp(end_c, num - floor(num)) or color3.new(0, 0, 0)
+									update_value(color)
+								end
+								library.colorpicking = false
+							end
+						end)
+
+						local leave
+						leave = hue.mouse_leave:connect(function()
+							input:disconnect()
+							leave:disconnect()
+						end)
+					end)
+
+					picker2.mouse_enter:connect(function()
+						local input = picker2.input_began:connect(function(key)
+							if key.user_input_type == enum.user_input_type.mouse_button1 then
+								while heartbeat:wait() and user_input_service:is_mouse_button_pressed(enum.user_input_type.mouse_button1) do
+									library.colorpicking = true
+									local x_percent = (picker_x - picker2.absolute_position.x) / picker2.absolute_size.x
+									local y_percent = (picker_y - picker2.absolute_position.y - 36) / picker2.absolute_size.y
+									local color = white:lerp(picker2.background_color3, x_percent):lerp(black, y_percent)
+									update_value(color)
+									old_percent_x, old_percent_y = x_percent, y_percent
+								end
+
+								library.colorpicking = false
+							end
+						end)
+						local leave
+						leave = picker2.mouse_leave:connect(function()
+							input:disconnect()
+							leave:disconnect()
+						end)
+					end)
+
+					hue.mouse_moved:connect(function(_, y)
+						hue_y = y
+					end)
+
+					picker2.mouse_moved:connect(function(x, y)
+						picker_x, picker_y = x, y
+					end)
+				end
+				
+				do
+					local toggle = c_menu_key
+					library.flags["n_use_menu_key"] = false
+
+					table.insert(window.connections, toggle.text_button.mouse_enter:connect(function()
+						local ui_stroke: ui_stroke = toggle.frame.outer
+
+						local tween = library:create_tween(
+							{ color = color3.from_rgb() },
+							{ color = library.menu.colors.accent },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					table.insert(window.connections, toggle.text_button.mouse_leave:connect(function()
+						local ui_stroke: ui_stroke = toggle.frame.outer
+
+						local tween = library:create_tween(
+							{ color = library.menu.colors.accent },
+							{ color = color3.from_rgb() },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					local function update_state(): () -> () -> nil 
+						local value: boolean = library.flags["n_use_menu_key"]
+
+						value = not value
+						library.flags["n_use_menu_key"] = value
+
+						if value then
+							toggle.frame.background_color3 = color3.from_rgb(255, 255, 255)
+							toggle.frame.disabled.enabled = false
+							toggle.frame.enabled.enabled = true
+						else
+							toggle.frame.background_color3 = color3.from_rgb(27, 25, 27)
+							toggle.frame.disabled.enabled = true
+							toggle.frame.enabled.enabled = false
+						end
+
+						if data.callback then
+							task.spawn(data.callback, value)
+						end
+					end
+
+					local function get_state(): () -> () -> nil 
+						return library.flags["n_use_menu_key"] or false
+					end
+
+					table.insert(window.connections, toggle.text_button.mouse_button1_click:connect(function()
+						update_state()
+					end))
+					
+					local bind = toggle.bind
+					local button = bind.text_button
+					local next = false
+
+					local function update_value(val): () -> ()
+						if library.colorpicking then return end
+						library.flags["n_c_menu_key"] = val
+						button.text = library.keys[val] or val.name
+					end
+
+					user_input_service.input_began:connect(function(key): ()
+						local key = key.key_code == enum.key_code.unknown and key.user_input_type or key.key_code
+
+						if next then
+							if not table.find(library.blacklisted_keys, key) then
+								next = false
+								library.flags["n_c_menu_key"] = key
+								button.text = library.keys[key] or key.name
+								button.text_color3 = color3.from_rgb(155, 155, 155)
+							end
+						end
+					end)
+
+					button.mouse_button1_click:connect(function()
+						if library.colorpicking then return end
+						library.flags[data.flag or "keybind"] = enum.key_code.unknown
+						button.text = "--"
+						button.text_color3 = library.menu.colors.accent
+						next = true
+					end)
+
+					library.flags["n_c_menu_key"] = enum.key_code.right_shift
+
+					update_value(library.flags["n_c_menu_key"])
+				end
+				
+				do
+					local flag_name = "nytrnl_cfg"
+					local options = {}
+					for _, path in listfiles("nyura/configs/") do
+						local cut = path:match("[^/\\]+$")
+						local name = cut:gsub("%.json$", "")
+						table.insert(options, name)
+					end
+					library.flags["nytrnl_cfg"] = options[1] or "default"				
+
+					local function build_display(): string
+						local val = library.flags[flag_name]
+						
+						return tostring(val or "")
+					end
+
+					local function update_value(value: string | {string})
+						if type(value) ~= "string" then return end
+						library.flags[flag_name] = value
+						config_dropdown.frame.visible = false
+						config_dropdown.bg.image_label.rotation = 0
+
+						config_dropdown.bg.main.text_label.text = build_display()
+
+						for _, child in config_dropdown.frame.holder:get_children() do
+							if child:is_a("frame") and child:find_first_child_of_class("text_label") then
+								local text = child.text_label.text
+								
+								if rawequal(library.flags[flag_name], text) then
+									child.text_label.text_color3 = library.menu.colors.accent
+								else
+									child.text_label.text_color3 = color3.from_rgb(255, 255, 255)
+								end
+							end
+						end
+					end
+
+					local function create_options(arr: { string })
+						for idx, option in arr or {} do
+							local opt: frame = config_dropdown.frame.holder.sample:clone()
+							opt.name = option
+							opt.visible = true
+							opt.layout_order = idx
+							opt.text_label.text = option
+							opt.parent = config_dropdown.frame.holder
+							opt.parent.parent.size += udim2.new(0, 0, 0, 16)
+
+							if rawequal(library.flags[flag_name], option) then
+								opt.text_label.text_color3 = library.menu.colors.accent
+							else
+								opt.text_label.text_color3 = color3.from_rgb(255, 255, 255)
+							end
+
+							opt.text_button.mouse_button1_click:connect(function()
+								update_value(option)
+							end)
+						end
+					end
+
+					config_dropdown.bg.main.button.mouse_button1_click:connect(function()
+						config_dropdown.frame.visible = not config_dropdown.frame.visible
+						config_dropdown.bg.image_label.rotation = config_dropdown.frame.visible and 180 or 0
+					end)
+
+					create_options(options)
+					update_value(options[1])
+
+					config_save.text_button.mouse_button1_click:connect(function()
+						local selected: string = config_dropdown.parent.textbox.frame.pw.text
+						writefile("nyura/configs/".. selected ..".json", library:save_config(selected))
+					end)
+					
+					config_load.text_button.mouse_button1_click:connect(function()
+						local selected: string = config_dropdown.bg.main.text_label.text
+						library:load_config(selected)
+					end)
+					
+					for idx, button in { config_load, config_save, config_delete } do
+						local ui_gradient: ui_gradient = button.ui_gradient
+						local current_tween: any = nil
+						local ui_stroke: ui_stroke
+
+						table.insert(window.connections, button.text_button.mouse_button1_click:connect(function()
+							for _, child in button:get_children() do
+								if child:is_a("ui_stroke") and child.border_stroke_position == enum.border_stroke_position.outer then
+									ui_stroke = child
+									break
+								end
+							end
+
+							if not ui_stroke then return end
+
+							local original_color = ui_stroke.color
+							local accent_color = library.menu.colors.accent
+
+							local tween = library:create_tween(
+								{ color = original_color },
+								{ color = accent_color },
+								{
+									duration = 0.05,
+									easing = "quad",
+									direction = "in_out",
+									auto_play = false
+								}
+							)
+
+							tween:set_on_update(function(current_values)
+								ui_stroke.color = current_values.color
+							end)
+
+							tween:set_on_complete(function()
+								local tween_back = library:create_tween(
+									{ color = accent_color },
+									{ color = original_color },
+									{
+										duration = 0.05,
+										easing = "quad",
+										direction = "in_out",
+										auto_play = false
+									}
+								)
+								tween_back:set_on_update(function(current_values)
+									ui_stroke.color = current_values.color
+								end)
+								tween_back:play()
+							end)
+
+							tween:play()
+						end))
+
+						local function tween_rotation(target_rotation)
+							if current_tween then
+								current_tween:stop(true)
+							end
+
+							local tween = library:create_tween(
+								{ rotation = ui_gradient.rotation },
+								{ rotation = target_rotation },
+								{
+									duration = 0.16,
+									easing = "quad",
+									direction = "in_out",
+									auto_play = false
+								}
+							)
+
+							current_tween = tween
+
+							tween:set_on_update(function(current_values)
+								ui_gradient.rotation = current_values.rotation
+							end)
+
+							tween:play()
+						end
+
+						table.insert(window.connections, button.text_button.mouse_enter:connect(function()
+							tween_rotation(90)
+						end))
+
+						table.insert(window.connections, button.text_button.mouse_leave:connect(function()
+							tween_rotation(-90)
+						end))
+					end
+				end
+			end)
+		end
+		
+		function tab:create_multisection(data: { [string]: any }): () -> ()
+			if not data then return end
+			data = library.struct(data, false, false)
+			local section_frame: frame = ref:find_first_child("multisection"):clone()
+			local section_location: string = data.location == 2 and "r" or "l"
+			local section_one: {} = library.struct({
+				toggles = library.struct({}, false, false),
+				dropdowns = library.struct({}, false, false),
+				keybinds = library.struct({}, false, false),
+				sliders = library.struct({}, false, false),
+			}, false, false)
+			
+			local section_two: {} = library.struct({
+				toggles = library.struct({}, false, false),
+				dropdowns = library.struct({}, false, false),
+				keybinds = library.struct({}, false, false),
+				sliders = library.struct({}, false, false),
+			}, false, false)
+			
+			local sections: {} = data.sections
+			if #sections > 2 then return end
+			
+			section_frame.pre1.text = data.text1 or "multisection 1"
+			section_frame.pre2.text = data.text2 or "multisection 2"
+
+			section_frame.name = data.text or "multisection"
+			section_frame.parent = tab_section_frame[section_location]
+			section_frame.underline.size = udim2.new(1, 0, 0, 2)
+			
+			local first_tab: frame = section_frame.section_tab["1"]
+			local second_tab: frame = section_frame.section_tab["2"]
+			
+			local section_name_one: string = sections[1]
+			local section_name_two: string = sections[2]
+			
+			first_tab.pre.text = section_name_one
+			second_tab.pre.text = section_name_two
+			
+			local tabs: frame = section_frame.section_tab:get_children()
+			
+			local function init_tabs(): () -> ()
+				for _, tab: frame in tabs do
+					if tab:is_a("frame") then
+						local btn = tab:find_first_child("text_button")
+						btn.mouse_button1_click:connect(function()
+							for _, sections in section_frame:get_children() do
+								if sections.name:find("content") then
+									sections.visible = false
+								end
+							end
+
+							section_frame["content" .. btn.parent.name].visible = true
+
+							if rawequal(btn.parent.name, "1") then
+								section_frame.pre1.visible = true
+								section_frame.pre2.visible = false
+								section_frame.section_tab["1"].frame.visible = true
+								section_frame.section_tab["2"].frame.visible = false
+								section_frame.section_tab["2"].background_transparency = 1
+								section_frame.section_tab["1"].background_transparency = 0
+							else
+								section_frame.pre1.visible = false
+								section_frame.pre2.visible = true
+								section_frame.section_tab["1"].frame.visible = true
+								section_frame.section_tab["2"].frame.visible = true
+								section_frame.section_tab["2"].background_transparency = 0
+								section_frame.section_tab["1"].background_transparency = 1
+							end
+						end)
+					end
+				end
+			end
+			
+			task.spawn(init_tabs, nil)
+			
+			local function create_label(data: { [string]: any }): () -> ()
+				if not data then return end
+				
+				data = library.struct(data, false, false)
+				assert(data.text, "[nyura] invalid label text")
+
+				local label_frame: frame = ref:find_first_child("label"):clone()
+				local section_index: number = data.section or 1
+				label_frame.parent = section_frame["content" .. section_index]
+				
+				section_frame.underline.size = udim2.new(1, 0, 0, 2)
+
+				label_frame.text_label.text = data.text or "label"
+			end				
+			
+			local function create_textbox(data: { [string]: any }): () -> ()
+				if not data then return end
+				data = library.struct(data, false, false)
+				local textbox_frame: frame = ref:find_first_child("textbox"):clone()
+				local textbox: {} = library.struct({}, false, false)
+				local section_index: number = data.section or 1
+				textbox_frame.parent = section_frame["content" .. section_index]
+				textbox_frame.text_label.text = data.text or "textbox"
+				textbox_frame.name = data.text or "textbox"
+				textbox_frame.frame.pw.text = data.default or ""
+				library.flags[data.flag or "textbox"] = data.default or ""
+
+				section_frame.underline.size = udim2.new(1, 0, 0, 2)
+
+				local ui_stroke: ui_stroke = textbox_frame.frame.pw.outer
+				local button: text_button = textbox_frame.frame.pw
+
+				table.insert(window.connections, button.mouse_enter:connect(function()
+					local tween = library:create_tween(
+						{ color = color3.from_rgb() },
+						{ color = library.menu.colors.accent },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				table.insert(window.connections, button.mouse_leave:connect(function()
+					local tween = library:create_tween(
+						{ color = library.menu.colors.accent },
+						{ color = color3.from_rgb() },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				table.insert(window.connections, button.focus_lost:connect(function()
+					library.flags[data.flag or "textbox"] = button.text
+
+					if data.callback then
+						task.spawn(data.callback, button.text)
+					end
+				end))
+				
+				library.options[data.flag] = {type = "textbox", change_state = function(text) button.text = text end, old_args = args}
+			end
+
+			local function create_button(data: { [string]: any }): () -> ()
+				if not data then return end
+				data = library.struct(data, false, false)
+				local button_frame: frame = ref:find_first_child("button"):clone()
+				local button: {} = library.struct({}, false, false)
+				local section_index: number = data.section or 1
+				button_frame.parent = section_frame["content" .. section_index]
+				button_frame.text_button.text = data.text or "button"
+				button_frame.name = data.text or "button"
+
+				section_frame.size += udim2.new(0, 0, .065, 0)
+				section_frame.underline.size = udim2.new(1, 0, 0, 2)
+
+				table.insert(window.connections, button_frame.text_button.mouse_button1_click:connect(function()
+					if data.callback then
+						task.spawn(data.callback, os.clock())
+					end
+
+					local ui_stroke: ui_stroke
+					for _, child in button_frame:get_children() do
+						if child:is_a("ui_stroke") and child.border_stroke_position == enum.border_stroke_position.outer then
+							ui_stroke = child
+							break
+						end
+					end
+
+					if not ui_stroke then return end
+
+					local original_color = ui_stroke.color
+					local accent_color = library.menu.colors.accent
+
+					local tween = library:create_tween(
+						{ color = original_color },
+						{ color = accent_color },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:set_on_complete(function()
+						local tween_back = library:create_tween(
+							{ color = accent_color },
+							{ color = original_color },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+						tween_back:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+						tween_back:play()
+					end)
+
+					tween:play()
+				end))
+
+				local ui_gradient: ui_gradient = button_frame.ui_gradient
+				local current_tween: any = nil
+
+				local function tween_rotation(target_rotation)
+					if current_tween then
+						current_tween:stop(true)
+					end
+
+					local tween = library:create_tween(
+						{ rotation = ui_gradient.rotation },
+						{ rotation = target_rotation },
+						{
+							duration = 0.16,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					current_tween = tween
+
+					tween:set_on_update(function(current_values)
+						ui_gradient.rotation = current_values.rotation
+					end)
+
+					tween:play()
+				end
+
+				table.insert(window.connections, button_frame.text_button.mouse_enter:connect(function()
+					tween_rotation(90)
+				end))
+
+				table.insert(window.connections, button_frame.text_button.mouse_leave:connect(function()
+					tween_rotation(-90)
+				end))
+			end
+
+			local function create_dropdown(data: { [string]: any }): ()
+				if not data then return end
+				data = library.struct(data, false, false)
+				local section_index: number = data.section or 1
+				local dropdown_frame: frame = ref:find_first_child("list"):clone()
+				dropdown_frame.parent = section_frame["content" .. section_index]
+				dropdown_frame.text_label.text = data.text or "dropdown"
+				dropdown_frame.name = data.text or "dropdown"
+
+				local button = dropdown_frame.bg.main.button
+				local ui_stroke = dropdown_frame.bg.main.outer
+
+				local flag_name = data.flag or "dropdown"
+
+				table.insert(window.connections, button.mouse_enter:connect(function()
+					local tween = library:create_tween(
+						{ color = color3.from_rgb() },
+						{ color = library.menu.colors.accent },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				table.insert(window.connections, button.mouse_leave:connect(function()
+					local tween = library:create_tween(
+						{ color = library.menu.colors.accent },
+						{ color = color3.from_rgb() },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				if data.multichoice then
+					if type(data.default) == "table" then
+						library.flags[flag_name] = { unpack(data.default) }
+					elseif type(data.default) == "string" then
+						library.flags[flag_name] = { data.default }
+					else
+						library.flags[flag_name] = {}
+					end
+				else
+					library.flags[flag_name] = data.default or data.options[1] or nil
+				end
+
+				local function build_display(): string
+					local val = library.flags[flag_name]
+					if data.multichoice then
+						if #val == 0 then return "" end
+						return table.concat(val, ", ")
+					else
+						return tostring(val or "")
+					end
+				end
+
+				local function update_value(value: string | {string})
+					if data.multichoice then
+						if type(value) == "string" then
+							local sel = library.flags[flag_name]
+							local index = table.find(sel, value)
+							if index then
+								if #sel == 1 then
+									return 
+								end
+
+								table.remove(sel, index)
+							else
+								table.insert(sel, value)
+							end
+						elseif type(value) == "table" then
+							library.flags[flag_name] = { unpack(value) }
+						end
+					else
+						if type(value) ~= "string" then return end
+						library.flags[flag_name] = value
+						dropdown_frame.frame.visible = false
+						dropdown_frame.bg.image_label.rotation = 0
+					end
+
+					dropdown_frame.bg.main.text_label.text = build_display()
+
+					for _, child in dropdown_frame.frame.holder:get_children() do
+						if child:is_a("frame") and child:find_first_child_of_class("text_label") then
+							local text = child.text_label.text
+							if data.multichoice then
+								if table.find(library.flags[flag_name], text) then
+									child.text_label.text_color3 = library.menu.colors.accent
+								else
+									child.text_label.text_color3 = color3.from_rgb(255, 255, 255)
+								end
+							else
+								if rawequal(library.flags[flag_name], text) then
+									child.text_label.text_color3 = library.menu.colors.accent
+								else
+									child.text_label.text_color3 = color3.from_rgb(255, 255, 255)
+								end
+							end
+						end
+					end
+
+					if data.callback then
+						task.spawn(data.callback, library.flags[flag_name])
+					end
+				end
+
+				local function create_options(arr: { string })
+					for idx, option in arr or {} do
+						local opt: frame = dropdown_frame.frame.holder.sample:clone()
+						opt.name = option
+						opt.visible = true
+						opt.layout_order = idx
+						opt.text_label.text = option
+						opt.parent = dropdown_frame.frame.holder
+						opt.parent.parent.size += udim2.new(0, 0, 0, 16)
+
+						if data.multichoice then
+							if table.find(library.flags[flag_name], option) then
+								opt.text_label.text_color3 = library.menu.colors.accent
+							else
+								opt.text_label.text_color3 = color3.from_rgb(255, 255, 255)
+							end
+						else
+							if rawequal(library.flags[flag_name], option) then
+								opt.text_label.text_color3 = library.menu.colors.accent
+							else
+								opt.text_label.text_color3 = color3.from_rgb(255, 255, 255)
+							end
+						end
+
+						opt.text_button.mouse_button1_click:connect(function()
+							update_value(option)
+						end)
+					end
+
+					library.options[flag_name].values = arr
+				end
+
+				dropdown_frame.bg.main.button.mouse_button1_click:connect(function()
+					dropdown_frame.frame.visible = not dropdown_frame.frame.visible
+					dropdown_frame.bg.image_label.rotation = dropdown_frame.frame.visible and 180 or 0
+				end)
+
+				library.options[flag_name] = {
+					type = "list",
+					change_state = update_value,
+					values = data.options,
+					old_args = data,
+					refresh = create_options,
+				}
+
+				create_options(data.options)
+				update_value(data.default or data.options[1])
+			end
+			
+			local function create_toggle(data: { [string]: any }): () -> ()
+				if not data then return end
+				data = library.struct(data, false, false)
+				local toggle: frame = ref:find_first_child("toggle"):clone()
+				local toggles: {} = library.struct({
+					bound = false,
+					binds = library.struct({}, false, false)
+				}, false, false)
+				toggle.name = data.text or "toggle"
+				print(data.text)
+				toggle.text_label.text = data.text or "toggle"
+				local section_index: number = data.section or 1
+				toggle.parent = section_frame["content" .. section_index]
+
+				library.flags[data.flag or "toggle"] = false
+				section_frame.underline.size = udim2.new(1, 0, 0, 2)
+
+				table.insert(window.connections, toggle.text_button.mouse_enter:connect(function()
+					local ui_stroke: ui_stroke = toggle.frame.outer
+
+					local tween = library:create_tween(
+						{ color = color3.from_rgb() },
+						{ color = library.menu.colors.accent },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				table.insert(window.connections, toggle.text_button.mouse_leave:connect(function()
+					local ui_stroke: ui_stroke = toggle.frame.outer
+
+					local tween = library:create_tween(
+						{ color = library.menu.colors.accent },
+						{ color = color3.from_rgb() },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				local flag_name = data.flag or "toggle"
+
+				local function change_state(new_state: boolean)
+					library.flags[flag_name] = new_state
+					local toggle_frame = toggle
+
+					if new_state then
+						toggle_frame.frame.background_color3 = color3.from_rgb(255, 255, 255)
+						toggle_frame.frame.disabled.enabled = false
+						toggle_frame.frame.enabled.enabled = true
+					else
+						toggle_frame.frame.background_color3 = color3.from_rgb(27, 25, 27)
+						toggle_frame.frame.disabled.enabled = true
+						toggle_frame.frame.enabled.enabled = false
+					end
+
+					if data.callback then
+						task.spawn(data.callback, new_state)
+					end
+
+					if window.list and toggles.bound then
+						if not rawequal(toggle.bind.text_button.text, "unknown") then
+							window:update_bind_entry({ state = toggles:get_state(), key = toggle.bind.text_button.text, feature = toggle.text_label.text })
+						end
+					end
+				end
+
+				function toggles:update_state(): () -> () -> nil 
+					local value: boolean = library.flags[data.flag]
+
+					value = not value
+					library.flags[data.flag or "toggle"] = value
+
+					if value then
+						toggle.frame.background_color3 = color3.from_rgb(255, 255, 255)
+						toggle.frame.disabled.enabled = false
+						toggle.frame.enabled.enabled = true
+					else
+						toggle.frame.background_color3 = color3.from_rgb(27, 25, 27)
+						toggle.frame.disabled.enabled = true
+						toggle.frame.enabled.enabled = false
+					end
+
+					if data.callback then
+						task.spawn(data.callback, value)
+					end
+
+					if window.list and toggles.bound then
+						if not rawequal(toggle.bind.text_button.text, "unknown") then
+							window:update_bind_entry({ state = toggles:get_state(), key = toggle.bind.text_button.text, feature = toggle.text_label.text })
+						end
+					end
+				end
+
+				function toggles:get_state(): () -> () -> nil 
+					return library.flags[data.flag] or false
+				end
+
+				table.insert(window.connections, toggle.text_button.mouse_button1_click:connect(function()
+					change_state(not library.flags[flag_name])
+				end))
+
+				library.options[flag_name] = {
+					type = "toggle",
+					change_state = change_state,
+					old_args = data
+				}
+
+				function toggles:create_bind(data: { [string]: any }): () -> ()
+					if not data then return end
+					data = library.struct(data, false, false)
+					toggles.bound = true
+					local bind = toggle.bind
+					bind.visible = true
+					local button = bind.text_button
+					local next = false
+
+					local function update_value(val): () -> ()
+						if library.colorpicking then return end
+						library.flags[data.flag or "keybind"] = val
+						button.text = library.keys[val] or val.name
+					end
+
+					user_input_service.input_began:connect(function(key): ()
+						local key = key.key_code == enum.key_code.unknown and key.user_input_type or key.key_code
+
+						if next then
+							if not table.find(library.blacklisted_keys, key) then
+								next = false
+								library.flags[data.flag or "keybind"] = key
+								button.text = library.keys[key] or key.name
+								button.text_color3 = color3.from_rgb(155, 155, 155)
+							end
+						end
+
+						if not next and key == library.flags[data.flag or "keybind"] and data.callback then
+							if not data.ignore then
+								toggles:update_state()
+							end
+
+							task.spawn(data.callback, key)
+							task.spawn(function()
+								if window.list then
+									window:create_bind_entry({ key = library.keys[key] or key.name, feature = toggle.text_label.text })
+									window:update_bind_entry({ state = toggles:get_state(), key = library.keys[key] or key.name, feature = toggle.text_label.text })
+								end
+							end)
+						end
+					end)
+
+					button.mouse_button1_click:connect(function()
+						if library.colorpicking then return end
+						library.flags[data.flag or "keybind"] = enum.key_code.unknown
+						button.text = "--"
+						button.text_color3 = library.menu.colors.accent
+						next = true
+					end)
+
+					library.flags[data.flag or "keybind"] = enum.key_code.unknown
+					library.options[data.flag] = {type = "keybind", change_state = update_value, old_args = args}
+
+					update_value(data.default or enum.key_code.unknown)
+				end
+
+				function toggles:create_colorpicker(data: { [string]: any }): () -> ()
+					if not data then return end
+					data = library.struct(data, false, false)
+					local picker: color_picker = {
+						name = data.text or "colorpicker",
+						color = data.default or color3.new(1, 1, 1),
+						set_color = function(e)
+							toggle.colorpicker.background_color3 = e
+						end
+					}
+
+					local hue_value = 0
+					local sat_value = 1
+					local val_value = 1
+
+					local colorpicker: frame = toggle.colorpicker
+					colorpicker.visible = true
+					colorpicker.parent.z_index += 1
+
+					local colorpicker_inner = instance.new("frame")
+					local mid = instance.new("frame")
+					local front = instance.new("frame")
+					local button2 = instance.new("text_button")
+					local color_frame = instance.new("frame")
+					local color_frame_2 = instance.new("frame")
+					local hue_frame = instance.new("frame")
+					local main = instance.new("frame")
+					local hue = instance.new("image_label")
+					local picker_frame = instance.new("frame")
+					local main_2 = instance.new("frame")
+					local picker2 = instance.new("image_label")
+					local clr = instance.new("frame")
+					local copy = instance.new("text_button")
+
+					button2.name = "button2"
+					button2.parent = colorpicker
+					button2.background_color3 = color3.from_rgb(255, 255, 255)
+					button2.background_transparency = 1.000
+					button2.size = udim2.new(1, 0, 1, 0)
+					button2.text = ""
+					button2.font = enum.font.source_sans
+					button2.text_color3 = color3.from_rgb(0, 0, 0)
+					button2.text_size = 14.000
+
+					color_frame.name = "color_frame"
+					color_frame.parent = toggle
+					color_frame.background_color3 = color3.from_rgb(35, 35, 35)
+					color_frame.border_color3 = color3.from_rgb(0, 0, 0)
+					color_frame.border_size_pixel = 2
+					color_frame.position = udim2.new(0.101092957, 0, 0.75, 0)
+					color_frame.size = udim2.new(0, 137, 0, 128)
+					color_frame.visible = false
+					color_frame.z_index = 685486548
+
+					local screen_gui_z = toggle:find_first_ancestor_which_is_a("screen_gui")
+					if not screen_gui_z then
+						return
+					end
+
+					color_frame.parent = screen_gui_z
+					color_frame.anchor_point = vector2.new(1, 0)
+					color_frame.position = udim2.new(1, -10, 0, 10)
+
+					color_frame_2.name = "color_frame"
+					color_frame_2.parent = color_frame
+					color_frame_2.background_color3 = color3.from_rgb(20, 20, 20)
+					color_frame_2.border_color3 = color3.from_rgb(60, 60, 60)
+					color_frame_2.size = udim2.new(1, 0, 1, 0)
+
+					hue_frame.name = "hue_frame"
+					hue_frame.parent = color_frame_2
+					hue_frame.parent = color_frame_2
+					hue_frame.background_color3 = color3.from_rgb(34, 34, 34)
+					hue_frame.border_color3 = color3.from_rgb(60, 60, 60)
+					hue_frame.border_size_pixel = 2
+					hue_frame.position = udim2.new(-0.0930000022, 18, -0.0599999987, 30)
+					hue_frame.size = udim2.new(0, 100, 0, 100)
+
+					main.name = "main"
+					main.parent = hue_frame
+					main.background_color3 = color3.from_rgb(18, 18, 18)
+					main.border_color3 = color3.from_rgb(0, 0, 0)
+					main.size = udim2.new(0, 100, 0, 100)
+					main.z_index = 8677777777777777
+
+					picker2.name = "picker"
+					picker2.parent = main
+					picker2.background_color3 = color3.from_rgb(232, 0, 255)
+					picker2.border_color3 = color3.from_rgb(0, 0, 0)
+					picker2.border_size_pixel = 0
+					picker2.size = udim2.new(0, 100, 0, 100)
+					picker2.z_index = 687678678
+					picker2.image = "rbxassetid://2615689005"
+
+					picker_frame.name = "picker_frame"
+					picker_frame.parent = color_frame
+					picker_frame.background_color3 = color3.from_rgb(34, 34, 34)
+					picker_frame.border_color3 = color3.from_rgb(60, 60, 60)
+					picker_frame.border_size_pixel = 2
+					picker_frame.position = udim2.new(0.711000025, 14, -0.0599999987, 30)
+					picker_frame.size = udim2.new(0, 20, 0, 100)
+
+					main_2.name = "main"
+					main_2.parent = picker_frame
+					main_2.background_color3 = color3.from_rgb(18, 18, 18)
+					main_2.border_color3 = color3.from_rgb(0, 0, 0)
+					main_2.size = udim2.new(0, 20, 0, 100)
+					main_2.z_index = 6
+
+					hue.name = "hue"
+					hue.parent = main_2
+					hue.background_color3 = color3.from_rgb(255, 0, 178)
+					hue.border_color3 = color3.from_rgb(0, 0, 0)
+					hue.border_size_pixel = 0
+					hue.size = udim2.new(0, 20, 0, 100)
+					hue.z_index = 104
+					hue.image = "rbxassetid://2615692420"
+
+					clr.name = "clr"
+					clr.parent = color_frame
+					clr.background_color3 = color3.from_rgb(35, 35, 35)
+					clr.background_transparency = 1.000
+					clr.border_color3 = color3.from_rgb(60, 60, 60)
+					clr.border_size_pixel = 2
+					clr.position = udim2.new(0.0280000009, 0, 0, 2)
+					clr.size = udim2.new(0, 129, 0, 14)
+					clr.z_index = 5
+
+					copy.name = "copy"
+					copy.parent = clr
+					copy.background_color3 = color3.from_rgb(18, 18, 18)
+					copy.background_transparency = 1.000
+					copy.border_size_pixel = 0
+					copy.size = udim2.new(0, 129, 0, 14)
+					copy.z_index = 5
+					copy.font = enum.font.source_sans
+					copy.text = data.text or "colorpicker"
+					copy.text_color3 = color3.from_rgb(100, 100, 100)
+					copy.text_size = 14.000
+					copy.text_stroke_transparency = 0.000
+
+					copy.mouse_button1_click:connect(function()
+						color_frame.visible = false
+					end)
+
+					button2.mouse_button1_click:connect(function()
+						color_frame.visible = not color_frame.visible
+					end)
+
+					local ui_stroke: ui_stroke = colorpicker.outer
+					local button: text_button = button2
+
+					table.insert(window.connections, button.mouse_enter:connect(function()
+						local tween = library:create_tween(
+							{ color = color3.from_rgb() },
+							{ color = library.menu.colors.accent },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					table.insert(window.connections, button.mouse_leave:connect(function()
+						local tween = library:create_tween(
+							{ color = library.menu.colors.accent },
+							{ color = color3.from_rgb() },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					local function update_value(value, fake_value)
+						if typeof(value) == "table" then value = fake_value end
+						picker:set_color(value)
+						front.background_color3 = value
+						library.flags[data.flag or "colorpicker"] = value
+						if data.callback then
+							task.spawn(data.callback, value)
+						end
+					end
+
+					local white, black = color3.new(1, 1, 1), color3.new(0, 0, 0)
+					local colors = {color3.new(1, 0, 0), color3.new(1, 1, 0), color3.new(0, 1, 0), color3.new(0, 1, 1), color3.new(0, 0, 1), color3.new(1, 0, 1), color3.new(1, 0, 0)}
+					local heartbeat = game:get_service("run_service").heartbeat
+
+					local picker_x, picker_y, hue_y = 0, 0, 0
+					local old_percent_x, old_percent_y = 0, 0
+					local base_hue_color = picker2.background_color3
+
+					hue.mouse_enter:connect(function()
+						local input = hue.input_began:connect(function(key)
+							if key.user_input_type == enum.user_input_type.mouse_button1 then
+								while heartbeat:wait() and user_input_service:is_mouse_button_pressed(enum.user_input_type.mouse_button1) do
+									library.colorpicking = true
+									local percent = math.clamp(
+										(hue_y - hue.absolute_position.y - 36) / hue.absolute_size.y,
+										0,
+										1
+									)
+									local num = math.max(1, math.min(7, math.floor(((percent * 7 + 0.5) * 100)) / 100))
+									local start_c = colors[math.floor(num)]
+									local end_c = colors[math.ceil(num)]
+									base_hue_color = start_c:lerp(end_c, num - math.floor(num))
+									picker2.background_color3 = base_hue_color
+
+									local color = white:lerp(base_hue_color, old_percent_x):lerp(black, old_percent_y)
+									update_value(color)
+								end
+								library.colorpicking = false
+							end
+						end)
+
+						local leave
+						leave = hue.mouse_leave:connect(function()
+							input:disconnect()
+							leave:disconnect()
+						end)
+					end)
+
+					picker2.mouse_enter:connect(function()
+						local input = picker2.input_began:connect(function(key)
+							if key.user_input_type == enum.user_input_type.mouse_button1 then
+								while heartbeat:wait() and user_input_service:is_mouse_button_pressed(enum.user_input_type.mouse_button1) do
+									library.colorpicking = true
+									local x_percent = math.clamp(
+										(picker_x - picker2.absolute_position.x) / picker2.absolute_size.x,
+										0,
+										1
+									)
+
+									local y_percent = math.clamp(
+										(picker_y - picker2.absolute_position.y - 36) / picker2.absolute_size.y,
+										0,
+										1
+									)
+
+									local color = white:lerp(base_hue_color, x_percent):lerp(black, y_percent)
+									update_value(color)
+									old_percent_x, old_percent_y = x_percent, y_percent
+								end
+
+								library.colorpicking = false
+							end
+						end)
+						local leave
+						leave = picker2.mouse_leave:connect(function()
+							input:disconnect()
+							leave:disconnect()
+						end)
+					end)
+
+					hue.mouse_moved:connect(function(_, y)
+						hue_y = y
+					end)
+
+					picker2.mouse_moved:connect(function(x, y)
+						picker_x, picker_y = x, y
+					end)
+
+					function picker:set_color(c: color3)
+						self.color = c
+						colorpicker.background_color3 = c
+					end
+
+					update_value(data.default or color3.from_rgb(255, 255, 255))
+					library.options[data.flag or "colorpicker_yes"] = {type = "colorpicker", change_state = update_value, args = data}
+
+					return picker
+				end
+
+				return toggles
+			end
+
+			local function create_slider(data: { [string]: any }): () -> ()
+				if not data then return end
+				data = library.struct(data, false, false)
+				local slider_frame: frame = ref:find_first_child("slider"):clone()
+				local slider: {} = library.struct({}, false, false)
+				local section_index: number = data.section or 1
+				slider_frame.parent = section_frame["content" .. section_index]
+				slider_frame.text_label.text = data.text or "slider"
+				slider_frame.name = data.text or "slider"
+
+				local min, max, value, callback = data.min or 0, data.max or 100, data.value or 0, data.callback or nil
+				local entered = false
+				local scrolling = false
+				local amount = 0
+
+				local fill = slider_frame.bg.main:find_first_child("fill")
+				local value_text = slider_frame.bg.main.text_label
+				local button = slider_frame.bg.main.text_button
+				assert(fill, "[nyura] critical error; slider fetch failed")
+
+				library.flags[data.flag or "slider"] = value
+				section_frame.underline.size = udim2.new(1, 0, 0, 2)
+
+				local ui_stroke: ui_stroke = slider_frame.bg.main.outer
+
+				table.insert(window.connections, button.mouse_enter:connect(function()
+					local tween = library:create_tween(
+						{ color = color3.from_rgb() },
+						{ color = library.menu.colors.accent },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				table.insert(window.connections, button.mouse_leave:connect(function()
+					local tween = library:create_tween(
+						{ color = library.menu.colors.accent },
+						{ color = color3.from_rgb() },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				local function update_value(value)
+					if library.colorpicking then return end
+					if value ~= 0 then
+						fill:tween_size(udim2.new(value / max, 0, 1, 0), enum.easing_direction.in, enum.easing_style.sine, 0.01)
+					else
+						fill:tween_size(udim2.new(0, 1, 1, 0), enum.easing_direction.in, enum.easing_style.sine, 0.01)
+					end
+					value_text.text = value.."°/"..max.."°"
+					library.flags[data.flag or "slider"] = value
+					if callback then
+						task.spawn(callback, value)
+					end
+				end
+
+				local step = data.step or 1
+
+				local function update_scroll()
+					if scrolling or library.scrolling or library.colorpicking then return end
+					while user_input_service:is_mouse_button_pressed(enum.user_input_type.mouse_button1) and screen_gui.enabled and not library.dragging do
+						run_service.render_stepped:wait()
+						library.scrolling = true
+						scrolling = true
+
+						local raw_value = min + ((library.mouse.x - button.absolute_position.x) / button.absolute_size.x) * (max - min)
+						if raw_value < min then raw_value = min end
+						if raw_value > max then raw_value = max end
+
+						local stepped_value = math.floor(raw_value / step + 0.5) * step
+						update_value(stepped_value)
+					end
+
+					if not screen_gui.enabled then
+						entered = false
+					end
+					scrolling = false
+					library.scrolling = false
+				end
+
+				button.mouse_enter:connect(function()
+					if library.colorpicking then return end
+					if scrolling or entered then return end
+					entered = true
+					while entered do 
+						task.wait()
+						update_scroll()
+					end
+				end)
+
+				button.mouse_leave:connect(function()
+					entered = false
+				end)
+
+				if value then
+					update_value(value)
+				end
+
+				library.flags[data.flag] = 0
+				update_value(value or 0)
+			end
+			
+			local binds: {
+				create_label: any,
+				create_button: any,
+				create_textbox: any,
+				create_dropdown: any,
+				create_slider: any,
+				create_toggle: any
+			} = {
+				["create_toggle"]   = create_toggle,
+				["create_dropdown"] = create_dropdown,
+				["create_slider"]   = create_slider,
+				["create_textbox"]  = create_textbox,
+				["create_button"]   = create_button,
+				["create_label"]    = create_label,
+			}
+
+			local sections: { [ frame ]: {} } = { section_one, section_two }
+			local list: { any } = {}
+
+			for _, sec in sections do
+				for key, fn in binds do
+					table.insert(list, {
+						function(...)
+							local s, k, f = ...
+							s[k] = f
+						end,
+						{ sec, key, fn }
+					})
+				end
+			end
+
+			library:multi_thread_list(list)
+			return section_one, section_two
+		end
+		
+		function tab:create_section(data: { [string]: any }): () -> ()
+			if not data then return end
+			data = library.struct(data, false, false)
+			local section_frame: frame = ref:find_first_child("section"):clone()
+			local section_location: string = data.location == 2 and "r" or "l"
+			local section: {} = library.struct({
+				toggles = library.struct({}, false, false),
+				dropdowns = library.struct({}, false, false),
+				keybinds = library.struct({}, false, false),
+				sliders = library.struct({}, false, false),
+			}, false, false)
+			
+			z_index -= 1
+			section_frame.content.pre.text = data.text or "section"
+			section_frame.name = data.text or "section"
+			section_frame.parent = tab_section_frame[section_location]
+			section_frame.underline.size = udim2.new(1, 0, 0, 2)
+			section_frame.z_index = z_index
+						
+			function section:create_seperator(): () -> ()
+				local seperator_frame: frame = ref:find_first_child("seperator"):clone()
+				seperator_frame.parent = section_frame.content
+				
+				section_frame.size += udim2.new(0, 0, 0, 17.5)
+				section_frame.underline.size = udim2.new(1, 0, 0, 2)
+			end
+			
+			function section:create_label(data: { [string]: any }): () -> ()
+				if not data then return end
+				data = library.struct(data, false, false)
+				assert(data.text, "[nyura] invalid label text")
+				
+				local label_frame: frame = ref:find_first_child("label"):clone()
+				label_frame.parent = section_frame.content
+
+				section_frame.size += udim2.new(0, 0, 0, 20)
+				section_frame.underline.size = udim2.new(1, 0, 0, 2)
+				
+				label_frame.text_label.text = data.text or "label"
+			end
+			
+			function section:create_textbox(data: { [string]: any }): () -> ()
+				if not data then return end
+				data = library.struct(data, false, false)
+				local textbox_frame: frame = ref:find_first_child("textbox"):clone()
+				local textbox: {} = library.struct({}, false, false)
+				textbox_frame.parent = section_frame.content
+				textbox_frame.text_label.text = data.text or "textbox"
+				textbox_frame.name = data.text or "textbox"
+				textbox_frame.frame.pw.text = data.default or ""
+				library.flags[data.flag or "textbox"] = data.default or ""
+				
+				section_frame.size += udim2.new(0, 0, 0, 32.5)
+				section_frame.underline.size = udim2.new(1, 0, 0, 2)
+				
+				local ui_stroke: ui_stroke = textbox_frame.frame.pw.outer
+				local button: text_button = textbox_frame.frame.pw
+
+				table.insert(window.connections, button.mouse_enter:connect(function()
+					local tween = library:create_tween(
+						{ color = color3.from_rgb() },
+						{ color = library.menu.colors.accent },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				table.insert(window.connections, button.mouse_leave:connect(function()
+					local tween = library:create_tween(
+						{ color = library.menu.colors.accent },
+						{ color = color3.from_rgb() },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+				
+				table.insert(window.connections, button.focus_lost:connect(function()
+					library.flags[data.flag or "textbox"] = button.text
+					
+					if data.callback then
+						task.spawn(data.callback, button.text)
+					end
+				end))
+			end
+			
+			function section:create_button(data: { [string]: any }): () -> ()
+				if not data then return end
+				data = library.struct(data, false, false)
+				local button_frame: frame = ref:find_first_child("button"):clone()
+				local button: {} = library.struct({}, false, false)
+				button_frame.parent = section_frame.content
+				button_frame.text_button.text = data.text or "button"
+				button_frame.name = data.text or "button"
+				
+				section_frame.size += udim2.new(0, 0, 0, 32.5)
+				section_frame.underline.size = udim2.new(1, 0, 0, 2)
+				
+				table.insert(window.connections, button_frame.text_button.mouse_button1_click:connect(function()
+					if data.callback then
+						task.spawn(data.callback, os.clock())
+					end
+
+					local ui_stroke: ui_stroke
+					for _, child in button_frame:get_children() do
+						if child:is_a("ui_stroke") and child.border_stroke_position == enum.border_stroke_position.outer then
+							ui_stroke = child
+							break
+						end
+					end
+					
+					if not ui_stroke then return end
+
+					local original_color = ui_stroke.color
+					local accent_color = library.menu.colors.accent
+
+					local tween = library:create_tween(
+						{ color = original_color },
+						{ color = accent_color },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:set_on_complete(function()
+						local tween_back = library:create_tween(
+							{ color = accent_color },
+							{ color = original_color },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+						tween_back:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+						tween_back:play()
+					end)
+
+					tween:play()
+				end))
+
+				local ui_gradient: ui_gradient = button_frame.ui_gradient
+				local current_tween: any = nil
+
+				local function tween_rotation(target_rotation)
+					if current_tween then
+						current_tween:stop(true)
+					end
+					
+					local tween = library:create_tween(
+						{ rotation = ui_gradient.rotation },
+						{ rotation = target_rotation },
+						{
+							duration = 0.16,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+					
+					current_tween = tween
+
+					tween:set_on_update(function(current_values)
+						ui_gradient.rotation = current_values.rotation
+					end)
+
+					tween:play()
+				end
+
+				table.insert(window.connections, button_frame.text_button.mouse_enter:connect(function()
+					tween_rotation(90)
+				end))
+
+				table.insert(window.connections, button_frame.text_button.mouse_leave:connect(function()
+					tween_rotation(-90)
+				end))
+			end
+			
+			function section:create_dropdown(data: { [string]: any }): ()
+				if not data then return end
+				data = library.struct(data, false, false)
+				drop_z_index -= 1
+
+				local dropdown_frame: frame = ref:find_first_child("list"):clone()
+				dropdown_frame.parent = section_frame.content
+				dropdown_frame.text_label.text = data.text or "dropdown"
+				dropdown_frame.name = data.text or "dropdown"
+				dropdown_frame.z_index = drop_z_index
+				
+				section_frame.size += udim2.new(0, 0, 0, 37.5)
+				local button = dropdown_frame.bg.main.button
+				local ui_stroke = dropdown_frame.bg.main.outer
+
+				local flag_name = data.flag or "dropdown"
+				
+				table.insert(window.connections, button.mouse_enter:connect(function()
+					local tween = library:create_tween(
+						{ color = color3.from_rgb() },
+						{ color = library.menu.colors.accent },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				table.insert(window.connections, button.mouse_leave:connect(function()
+					local tween = library:create_tween(
+						{ color = library.menu.colors.accent },
+						{ color = color3.from_rgb() },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				if data.multichoice then
+					if type(data.default) == "table" then
+						library.flags[flag_name] = { unpack(data.default) }
+					elseif type(data.default) == "string" then
+						library.flags[flag_name] = { data.default }
+					else
+						library.flags[flag_name] = {}
+					end
+				else
+					library.flags[flag_name] = data.default or data.options[1] or nil
+				end
+
+				local function build_display(): string
+					local val = library.flags[flag_name]
+					if data.multichoice then
+						if #val == 0 then return "" end
+						return table.concat(val, ", ")
+					else
+						return tostring(val or "")
+					end
+				end
+
+				local function update_value(value: string | {string})
+					if data.multichoice then
+						if type(value) == "string" then
+							local sel = library.flags[flag_name]
+							local index = table.find(sel, value)
+							if index then
+								if #sel == 1 then
+									return 
+								end
+								
+								table.remove(sel, index)
+							else
+								table.insert(sel, value)
+							end
+						elseif type(value) == "table" then
+							library.flags[flag_name] = { unpack(value) }
+						end
+					else
+						if type(value) ~= "string" then return end
+						library.flags[flag_name] = value
+						dropdown_frame.frame.visible = false
+						dropdown_frame.bg.image_label.rotation = 0
+					end
+
+					dropdown_frame.bg.main.text_label.text = build_display()
+
+					for _, child in dropdown_frame.frame.holder:get_children() do
+						if child:is_a("frame") and child:find_first_child_of_class("text_label") then
+							local text = child.text_label.text
+							if data.multichoice then
+								if table.find(library.flags[flag_name], text) then
+									child.text_label.text_color3 = library.menu.colors.accent
+								else
+									child.text_label.text_color3 = color3.from_rgb(255, 255, 255)
+								end
+							else
+								if rawequal(library.flags[flag_name], text) then
+									child.text_label.text_color3 = library.menu.colors.accent
+								else
+									child.text_label.text_color3 = color3.from_rgb(255, 255, 255)
+								end
+							end
+						end
+					end
+
+					if data.callback then
+						task.spawn(data.callback, library.flags[flag_name])
+					end
+				end
+
+				local function create_options(arr: { string })
+					for idx, option in arr or {} do
+						local opt: frame = dropdown_frame.frame.holder.sample:clone()
+						opt.name = option
+						opt.visible = true
+						opt.layout_order = idx
+						opt.text_label.text = option
+						opt.parent = dropdown_frame.frame.holder
+						opt.parent.parent.size += udim2.new(0, 0, 0, 16)
+
+						if data.multichoice then
+							if table.find(library.flags[flag_name], option) then
+								opt.text_label.text_color3 = library.menu.colors.accent
+							else
+								opt.text_label.text_color3 = color3.from_rgb(255, 255, 255)
+							end
+						else
+							if rawequal(library.flags[flag_name], option) then
+								opt.text_label.text_color3 = library.menu.colors.accent
+							else
+								opt.text_label.text_color3 = color3.from_rgb(255, 255, 255)
+							end
+						end
+
+						opt.text_button.mouse_button1_click:connect(function()
+							update_value(option)
+						end)
+					end
+
+					library.options[flag_name].values = arr
+				end
+
+				dropdown_frame.bg.main.button.mouse_button1_click:connect(function()
+					dropdown_frame.frame.visible = not dropdown_frame.frame.visible
+					dropdown_frame.bg.image_label.rotation = dropdown_frame.frame.visible and 180 or 0
+				end)
+
+				table.insert(section.dropdowns, dropdown_frame)
+
+				library.options[flag_name] = {
+					type = "list",
+					change_state = update_value,
+					values = data.options,
+					old_args = data,
+					refresh = create_options,
+				}
+
+				create_options(data.options)
+				update_value(data.default or data.options[1])
+			end
+
+			function section:create_slider(data: { [string]: any }): () -> ()
+				if not data then return end
+				data = library.struct(data, false, false)
+				local slider_frame: frame = ref:find_first_child("slider"):clone()
+				local slider: {} = library.struct({}, false, false)
+				slider_frame.parent = section_frame.content
+				slider_frame.text_label.text = data.text or "slider"
+				slider_frame.name = data.text or "slider"
+				
+				local min, max, value, callback = data.min or 0, data.max or 100, data.value or 0, data.callback or nil
+				local entered = false
+				local scrolling = false
+				local amount = 0
+				
+				local fill = slider_frame.bg.main:find_first_child("fill")
+				local value_text = slider_frame.bg.main.text_label
+				local button = slider_frame.bg.main.text_button
+				assert(fill, "[nyura] critical error; slider fetch failed")
+				
+				library.flags[data.flag or "slider"] = value
+				section_frame.size += udim2.new(0, 0, 0, 30)
+				section_frame.underline.size = udim2.new(1, 0, 0, 2)
+				
+				local ui_stroke: ui_stroke = slider_frame.bg.main.outer
+
+				table.insert(window.connections, button.mouse_enter:connect(function()
+					local tween = library:create_tween(
+						{ color = color3.from_rgb() },
+						{ color = library.menu.colors.accent },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+
+				table.insert(window.connections, button.mouse_leave:connect(function()
+					local tween = library:create_tween(
+						{ color = library.menu.colors.accent },
+						{ color = color3.from_rgb() },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+				
+				table.insert(section.sliders, slider_frame)
+				
+				local function update_value(value)
+					if library.colorpicking then return end
+					if value ~= 0 then
+						fill:tween_size(udim2.new(value / max, 0, 1, 0), enum.easing_direction.in, enum.easing_style.sine, 0.01)
+					else
+						fill:tween_size(udim2.new(0, 1, 1, 0), enum.easing_direction.in, enum.easing_style.sine, 0.01)
+					end
+					value_text.text = value.."°/"..max.."°"
+					library.flags[data.flag or "slider"] = value
+					if callback then
+						task.spawn(callback, value)
+					end
+				end
+				
+				local step = data.step or 1
+
+				local function update_scroll()
+					if scrolling or library.scrolling or library.colorpicking then return end
+					while user_input_service:is_mouse_button_pressed(enum.user_input_type.mouse_button1) and screen_gui.enabled and not library.dragging do
+						run_service.render_stepped:wait()
+						library.scrolling = true
+						scrolling = true
+
+						local raw_value = min + ((library.mouse.x - button.absolute_position.x) / button.absolute_size.x) * (max - min)
+						if raw_value < min then raw_value = min end
+						if raw_value > max then raw_value = max end
+
+						local stepped_value = math.floor(raw_value / step + 0.5) * step
+						update_value(stepped_value)
+					end
+					
+					if not screen_gui.enabled then
+						entered = false
+					end
+					scrolling = false
+					library.scrolling = false
+				end
+				
+				button.mouse_enter:connect(function()
+					if library.colorpicking then return end
+					if scrolling or entered then return end
+					entered = true
+					while entered do 
+						task.wait()
+						update_scroll()
+					end
+				end)
+				
+				button.mouse_leave:connect(function()
+					entered = false
+				end)
+				
+				if value then
+					update_value(value)
+				end
+				
+				library.flags[data.flag] = 0
+				library.options[data.flag] = {type = "slider", change_state = update_value, old_args = args}
+
+				update_value(value or 0)
+			end
+			
+			function section:create_toggle(data: { [string]: any }): () -> ()
+				if not data then return end
+				data = library.struct(data, false, false)
+				local toggle: frame = ref:find_first_child("toggle"):clone()
+				local toggles: {} = library.struct({
+					bound = false,
+					binds = library.struct({}, false, false)
+				}, false, false)
+				toggle.name = data.text or "toggle"
+				toggle.text_label.text = data.text or "toggle"
+				toggle.parent = section_frame.content
+				
+				library.flags[data.flag or "toggle"] = false
+				section_frame.size += udim2.new(0, 0, 0, 21.5)
+				section_frame.underline.size = udim2.new(1, 0, 0, 2)
+
+				table.insert(window.connections, toggle.text_button.mouse_enter:connect(function()
+					local ui_stroke: ui_stroke = toggle.frame.outer
+					
+					local tween = library:create_tween(
+						{ color = color3.from_rgb() },
+						{ color = library.menu.colors.accent },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+				
+				table.insert(window.connections, toggle.text_button.mouse_leave:connect(function()
+					local ui_stroke: ui_stroke = toggle.frame.outer
+
+					local tween = library:create_tween(
+						{ color = library.menu.colors.accent },
+						{ color = color3.from_rgb() },
+						{
+							duration = 0.05,
+							easing = "quad",
+							direction = "in_out",
+							auto_play = false
+						}
+					)
+
+					tween:set_on_update(function(current_values)
+						ui_stroke.color = current_values.color
+					end)
+
+					tween:play()
+				end))
+				
+				local flag_name = data.flag or "toggle"
+				
+				local function change_state(new_state: boolean)
+					library.flags[flag_name] = new_state
+					local toggle_frame = toggle
+
+					if new_state then
+						toggle_frame.frame.background_color3 = color3.from_rgb(255, 255, 255)
+						toggle_frame.frame.disabled.enabled = false
+						toggle_frame.frame.enabled.enabled = true
+					else
+						toggle_frame.frame.background_color3 = color3.from_rgb(27, 25, 27)
+						toggle_frame.frame.disabled.enabled = true
+						toggle_frame.frame.enabled.enabled = false
+					end
+
+					if data.callback then
+						task.spawn(data.callback, new_state)
+					end
+					
+					if window.list and toggles.bound then
+						if not rawequal(toggle.bind.text_button.text, "unknown") then
+							window:update_bind_entry({ state = toggles:get_state(), key = toggle.bind.text_button.text, feature = toggle.text_label.text })
+						end
+					end
+				end
+				
+				function toggles:update_state(): () -> () -> nil 
+					local value: boolean = library.flags[data.flag]
+
+					value = not value
+					library.flags[data.flag or "toggle"] = value
+
+					if value then
+						toggle.frame.background_color3 = color3.from_rgb(255, 255, 255)
+						toggle.frame.disabled.enabled = false
+						toggle.frame.enabled.enabled = true
+					else
+						toggle.frame.background_color3 = color3.from_rgb(27, 25, 27)
+						toggle.frame.disabled.enabled = true
+						toggle.frame.enabled.enabled = false
+					end
+
+					if data.callback then
+						task.spawn(data.callback, value)
+					end
+					
+					if window.list and toggles.bound then
+						if not rawequal(toggle.bind.text_button.text, "unknown") then
+							window:update_bind_entry({ state = toggles:get_state(), key = toggle.bind.text_button.text, feature = toggle.text_label.text, mode = data.mode or "toggle" })
+						end
+					end
+				end
+				
+				function toggles:get_state(): () -> () -> nil 
+					return library.flags[data.flag] or false
+				end
+				
+				table.insert(window.connections, toggle.text_button.mouse_button1_click:connect(function()
+					change_state(not library.flags[flag_name])
+				end))
+				
+				table.insert(section.toggles, toggle)
+				
+				library.options[flag_name] = {
+					type = "toggle",
+					change_state = change_state,
+					old_args = data
+				}
+				
+				if #section.toggles > 100 then
+					return
+				end
+				
+				function toggles:create_bind(data: { [string]: any }): () -> ()
+					if not data then return end
+					data = library.struct(data, false, false)
+					toggles.bound = true
+					local bind = toggle.bind
+					bind.visible = true
+					local button = bind.text_button
+					local next = false
+					
+					local function update_value(val): () -> ()
+						if library.colorpicking then return end
+						library.flags[data.flag or "keybind"] = val
+						button.text = library.keys[val] or val.name
+					end
+					
+					user_input_service.input_began:connect(function(key): ()
+						local key = key.key_code == enum.key_code.unknown and key.user_input_type or key.key_code
+						
+						if next then
+							if not table.find(library.blacklisted_keys, key) then
+								next = false
+								library.flags[data.flag or "keybind"] = key
+								button.text = library.keys[key] or key.name
+								button.text_color3 = color3.from_rgb(155, 155, 155)
+							end
+						end
+						
+						if not next and key == library.flags[data.flag or "keybind"] and data.callback then
+							if not data.ignore then
+								toggles:update_state()
+							end
+							
+							task.spawn(data.callback, key)
+							task.spawn(function()
+								if data.pls_ignore then
+									return
+								else
+									if window.list then
+										window:create_bind_entry({ key = library.keys[key] or key.name, feature = toggle.text_label.text, mode = data.mode or "toggle" })
+										window:update_bind_entry({ state = toggles:get_state(), key = library.keys[key] or key.name, feature = toggle.text_label.text, mode = data.mode or "toggle" })
+									end
+								end
+							end)
+						end
+					end)
+
+					button.mouse_button1_click:connect(function()
+						if library.colorpicking then return end
+						library.flags[data.flag or "keybind"] = enum.key_code.unknown
+						button.text = "--"
+						button.text_color3 = library.menu.colors.accent
+						next = true
+					end)
+
+					library.flags[data.flag or "keybind"] = enum.key_code.unknown
+					library.options[data.flag] = {type = "keybind", change_state = update_value, old_args = args}
+
+					update_value(data.default or enum.key_code.unknown)
+				end
+				
+				function toggles:create_colorpicker(data: { [string]: any }): () -> ()
+					if not data then return end
+					data = library.struct(data, false, false)
+					local picker: color_picker = {
+						name = data.text or "colorpicker",
+						color = data.default or color3.new(1, 1, 1),
+						set_color = function(e)
+							toggle.colorpicker.background_color3 = e
+						end
+					}
+					local colorpicker: frame = toggle.colorpicker
+					colorpicker.visible = true
+					colorpicker.parent.z_index += 1
+					
+					local colorpicker_inner = instance.new("frame")
+					local mid = instance.new("frame")
+					local front = instance.new("frame")
+					local button2 = instance.new("text_button")
+					local color_frame = instance.new("frame")
+					local color_frame_2 = instance.new("frame")
+					local hue_frame = instance.new("frame")
+					local main = instance.new("frame")
+					local hue = instance.new("image_label")
+					local picker_frame = instance.new("frame")
+					local main_2 = instance.new("frame")
+					local picker2 = instance.new("image_label")
+					local clr = instance.new("frame")
+					local copy = instance.new("text_button")
+
+					button2.name = "button2"
+					button2.parent = colorpicker
+					button2.background_color3 = color3.from_rgb(255, 255, 255)
+					button2.background_transparency = 1.000
+					button2.size = udim2.new(1, 0, 1, 0)
+					button2.text = ""
+					button2.font = enum.font.source_sans
+					button2.text_color3 = color3.from_rgb(0, 0, 0)
+					button2.text_size = 14.000
+
+					color_frame.name = "color_frame"
+					color_frame.parent = toggle
+					color_frame.background_color3 = color3.from_rgb(35, 35, 35)
+					color_frame.border_color3 = color3.from_rgb(0, 0, 0)
+					color_frame.border_size_pixel = 2
+					color_frame.position = udim2.new(0.101092957, 0, 0.75, 0)
+					color_frame.size = udim2.new(0, 137, 0, 128)
+					color_frame.visible = false
+					color_frame.z_index = 685486548
+
+					local screen_gui_z = toggle:find_first_ancestor_which_is_a("screen_gui")
+					if not screen_gui_z then
+						return
+					end
+
+					color_frame.parent = screen_gui_z
+					color_frame.anchor_point = vector2.new(1, 0)
+					color_frame.position = udim2.new(1, -10, 0, 10)
+
+					color_frame_2.name = "color_frame"
+					color_frame_2.parent = color_frame
+					color_frame_2.background_color3 = color3.from_rgb(20, 20, 20)
+					color_frame_2.border_color3 = color3.from_rgb(60, 60, 60)
+					color_frame_2.size = udim2.new(1, 0, 1, 0)
+
+					hue_frame.name = "hue_frame"
+					hue_frame.parent = color_frame_2
+					hue_frame.parent = color_frame_2
+					hue_frame.background_color3 = color3.from_rgb(34, 34, 34)
+					hue_frame.border_color3 = color3.from_rgb(60, 60, 60)
+					hue_frame.border_size_pixel = 2
+					hue_frame.position = udim2.new(-0.0930000022, 18, -0.0599999987, 30)
+					hue_frame.size = udim2.new(0, 100, 0, 100)
+
+					main.name = "main"
+					main.parent = hue_frame
+					main.background_color3 = color3.from_rgb(18, 18, 18)
+					main.border_color3 = color3.from_rgb(0, 0, 0)
+					main.size = udim2.new(0, 100, 0, 100)
+					main.z_index = 8677777777777777
+
+					picker2.name = "picker"
+					picker2.parent = main
+					picker2.background_color3 = color3.from_rgb(232, 0, 255)
+					picker2.border_color3 = color3.from_rgb(0, 0, 0)
+					picker2.border_size_pixel = 0
+					picker2.size = udim2.new(0, 100, 0, 100)
+					picker2.z_index = 687678678
+					picker2.image = "rbxassetid://2615689005"
+
+					picker_frame.name = "picker_frame"
+					picker_frame.parent = color_frame
+					picker_frame.background_color3 = color3.from_rgb(34, 34, 34)
+					picker_frame.border_color3 = color3.from_rgb(60, 60, 60)
+					picker_frame.border_size_pixel = 2
+					picker_frame.position = udim2.new(0.711000025, 14, -0.0599999987, 30)
+					picker_frame.size = udim2.new(0, 20, 0, 100)
+
+					main_2.name = "main"
+					main_2.parent = picker_frame
+					main_2.background_color3 = color3.from_rgb(18, 18, 18)
+					main_2.border_color3 = color3.from_rgb(0, 0, 0)
+					main_2.size = udim2.new(0, 20, 0, 100)
+					main_2.z_index = 6
+
+					hue.name = "hue"
+					hue.parent = main_2
+					hue.background_color3 = color3.from_rgb(255, 0, 178)
+					hue.border_color3 = color3.from_rgb(0, 0, 0)
+					hue.border_size_pixel = 0
+					hue.size = udim2.new(0, 20, 0, 100)
+					hue.z_index = 104
+					hue.image = "rbxassetid://2615692420"
+
+					clr.name = "clr"
+					clr.parent = color_frame
+					clr.background_color3 = color3.from_rgb(35, 35, 35)
+					clr.background_transparency = 1.000
+					clr.border_color3 = color3.from_rgb(60, 60, 60)
+					clr.border_size_pixel = 2
+					clr.position = udim2.new(0.0280000009, 0, 0, 2)
+					clr.size = udim2.new(0, 129, 0, 14)
+					clr.z_index = 5
+
+					copy.name = "copy"
+					copy.parent = clr
+					copy.background_color3 = color3.from_rgb(18, 18, 18)
+					copy.background_transparency = 1.000
+					copy.border_size_pixel = 0
+					copy.size = udim2.new(0, 129, 0, 14)
+					copy.z_index = 5
+					copy.font = enum.font.source_sans
+					copy.text = data.text or "colorpicker"
+					copy.text_color3 = color3.from_rgb(100, 100, 100)
+					copy.text_size = 14.000
+					copy.text_stroke_transparency = 0.000
+
+					copy.mouse_button1_click:connect(function()
+						color_frame.visible = false
+					end)
+
+					button2.mouse_button1_click:connect(function()
+						color_frame.visible = not color_frame.visible
+					end)
+					
+					local ui_stroke: ui_stroke = colorpicker.outer
+					local button: text_button = button2
+
+					table.insert(window.connections, button.mouse_enter:connect(function()
+						local tween = library:create_tween(
+							{ color = color3.from_rgb() },
+							{ color = library.menu.colors.accent },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					table.insert(window.connections, button.mouse_leave:connect(function()
+						local tween = library:create_tween(
+							{ color = library.menu.colors.accent },
+							{ color = color3.from_rgb() },
+							{
+								duration = 0.05,
+								easing = "quad",
+								direction = "in_out",
+								auto_play = false
+							}
+						)
+
+						tween:set_on_update(function(current_values)
+							ui_stroke.color = current_values.color
+						end)
+
+						tween:play()
+					end))
+
+					local function update_value(value, fake_value)
+						if typeof(value) == "table" then value = fake_value end
+						picker:set_color(value)
+						front.background_color3 = value
+						library.flags[data.flag or "colorpicker"] = value
+						if data.callback then
+							task.spawn(data.callback, value)
+						end
+					end
+
+					local white, black = color3.new(1, 1, 1), color3.new(0, 0, 0)
+					local colors = {color3.new(1, 0, 0), color3.new(1, 1, 0), color3.new(0, 1, 0), color3.new(0, 1, 1), color3.new(0, 0, 1), color3.new(1, 0, 1), color3.new(1, 0, 0)}
+					local heartbeat = game:get_service("run_service").heartbeat
+
+					local picker_x, picker_y, hue_y = 0, 0, 0
+					local old_percent_x, old_percent_y = 0, 0
+
+					hue.mouse_enter:connect(function()
+						local input = hue.input_began:connect(function(key)
+							if key.user_input_type == enum.user_input_type.mouse_button1 then
+								while heartbeat:wait() and user_input_service:is_mouse_button_pressed(enum.user_input_type.mouse_button1) do
+									library.colorpicking = true
+									local percent = (hue_y - hue.absolute_position.y - 36) / hue.absolute_size.y
+									local num = max(1, min(7, floor(((percent * 7 + 0.5) * 100)) / 100))
+									local start_c = colors[floor(num)]
+									local end_c = colors[ceil(num)]
+									local color = white:lerp(picker2.background_color3, old_percent_x):lerp(black, old_percent_y)
+									picker2.background_color3 = start_c:lerp(end_c, num - floor(num)) or color3.new(0, 0, 0)
+									update_value(color)
+								end
+								library.colorpicking = false
+							end
+						end)
+						
+						local leave
+						leave = hue.mouse_leave:connect(function()
+							input:disconnect()
+							leave:disconnect()
+						end)
+					end)
+
+					picker2.mouse_enter:connect(function()
+						local input = picker2.input_began:connect(function(key)
+							if key.user_input_type == enum.user_input_type.mouse_button1 then
+								while heartbeat:wait() and user_input_service:is_mouse_button_pressed(enum.user_input_type.mouse_button1) do
+									library.colorpicking = true
+									local x_percent = (picker_x - picker2.absolute_position.x) / picker2.absolute_size.x
+									local y_percent = (picker_y - picker2.absolute_position.y - 36) / picker2.absolute_size.y
+									local color = white:lerp(picker2.background_color3, x_percent):lerp(black, y_percent)
+									update_value(color)
+									old_percent_x, old_percent_y = x_percent, y_percent
+								end
+								
+								library.colorpicking = false
+							end
+						end)
+						local leave
+						leave = picker2.mouse_leave:connect(function()
+							input:disconnect()
+							leave:disconnect()
+						end)
+					end)
+
+					hue.mouse_moved:connect(function(_, y)
+						hue_y = y
+					end)
+
+					picker2.mouse_moved:connect(function(x, y)
+						picker_x, picker_y = x, y
+					end)
+
+					function picker:set_color(c: color3)
+						self.color = c
+						colorpicker.background_color3 = c
+					end
+					
+					update_value(data.default or color3.from_rgb(255, 255, 255))
+					library.options[data.flag or "colorpicker_yes"] = {type = "colorpicker", change_state = update_value, args = data}
+
+					return picker
+				end
+				
+				return toggles
+			end
+			
+			table.insert(tab.sections, section_frame)
+			return section
+		end
+		
+		if rawequal(#window.tabs, 1) then
+			tab:select_tab({ tab = tab_btn.name })
+		end
+		
+		return tab
+	end
+	
+	library.menu.is_loaded = true
+
+	return window
+end
+
+return library
